@@ -54,7 +54,7 @@ test('reads plain lines when there is no list', () => {
 
 test('a backup comes back whole, once', () => {
   const backup = exportJson(todos, lists, 99)
-  assert.equal(JSON.parse(backup).format, 'simple-todo')
+  assert.equal(JSON.parse(backup).format, 'devtodo')
   const fresh = importFile(backup, [], [lists[0]], 'default', newId, 100, TODAY)
   assert.deepEqual(fresh.todos, todos)
   assert.deepEqual(fresh.lists, [lists[1]])
@@ -76,5 +76,5 @@ test('a checklist is imported into the list being shown', () => {
 })
 
 test('the agent instructions name the inbox file', () => {
-  assert.ok(inboxInstructions('/home/me/.simple-todo/inbox.md').includes('/home/me/.simple-todo/inbox.md'))
+  assert.ok(inboxInstructions('/home/me/.devtodo/inbox.md').includes('/home/me/.devtodo/inbox.md'))
 })

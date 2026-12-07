@@ -25,7 +25,11 @@ const projects: OrcaProject[] = [
     ]
   }
 ]
-const KINDS = [{ value: 'claude', label: 'Claude Code' }, { value: 'codex', label: 'Codex' }]
+const KINDS = [
+  { value: 'antigravity', label: 'Antigravity' },
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'codex', label: 'Codex' }
+]
 
 function stateOf(patch: Partial<UiState> = {}): UiState {
   return { ...initialState(), todos: seed, projects, ...patch }
@@ -43,9 +47,7 @@ test('the header counts open to-dos and lights the filter when it hides somethin
   const plain = header(stateOf(), NOW)
   assert.ok(plain.includes('3 open · 1 urgent'))
   assert.ok(plain.includes('data-act="lists-toggle" aria-expanded="false"'))
-  assert.ok(plain.includes('<span class="truncate">Simple Todo</span>'))
-  // Still called by the default name: the pencil shows all the time.
-  assert.ok(plain.includes('<button class="title-edit unnamed" type="button" data-act="title-edit"'))
+  assert.ok(plain.includes('<span class="truncate">DevTodo</span>'))
   assert.ok(plain.includes('aria-label="New to-do"'))
   assert.ok(plain.includes('data-act="search-toggle" title="Search" aria-label="Search" aria-expanded="false"'))
   assert.ok(header(stateOf({ searching: true }), NOW).includes('aria-label="Close search" aria-expanded="true"'))
@@ -61,30 +63,27 @@ test('the header counts open to-dos and lights the filter when it hides somethin
   assert.ok(header(stateOf({ todos: late }), NOW).includes('<span class="overdue">1 overdue</span>'))
 })
 
-test('the title is the name of the list shown, and becomes a text box while renaming', () => {
-  const prefs = { ...DEFAULT_PREFS, lists: [{ id: 'default', title: 'Work <now>' }] }
-  const named = stateOf({ prefs })
-  assert.ok(header(named, NOW).includes('<span class="truncate">Work &lt;now&gt;</span>'))
-  assert.ok(header(named, NOW).includes('<button class="title-edit" type="button"'))
-  const renaming = header({ ...named, renaming: true }, NOW)
-  assert.ok(renaming.includes('data-input="title" maxlength="40" aria-label="List name" value="Work &lt;now&gt;"'))
-  assert.ok(!renaming.includes('data-act="lists-toggle"'))
-})
-
-test('the list menu switches lists and holds export, import and delete', () => {
-  const prefs = { ...DEFAULT_PREFS, lists: [...DEFAULT_PREFS.lists, { id: 'work', title: 'Work' }], list: 'work' }
-  const todos: Todo[] = [...seed, { id: 'w', text: 'Work thing', done: false, createdAt: NOW, list: 'work' }]
-  const html = listsPopover(stateOf({ todos, prefs }))
-  assert.ok(html.includes('aria-checked="true" data-act="list-pick" data-value="work"'))
-  assert.ok(html.includes('<span class="grow truncate">Simple Todo</span><span class="count">3</span>'))
-  assert.ok(html.includes('<span class="grow truncate">Work</span><span class="count">1</span>'))
-  for (const act of ['list-new', 'title-edit', 'export-markdown', 'export-json', 'import', 'copy-inbox', 'list-delete']) {
+test('the tools menu holds export, import and agent instructions', () => {
+  const html = listsPopover(stateOf())
+  for (const act of ['export-markdown', 'export-json', 'import', 'copy-inbox']) {
     assert.ok(html.includes(`data-act="${act}"`), act)
   }
-  assert.ok(listsPopover(stateOf({ todos, prefs, confirmList: true })).includes('data-act="list-delete-yes"'))
-  // The first list cannot be deleted.
-  assert.ok(!listsPopover(stateOf()).includes('list-delete'))
+  assert.ok(!html.includes('list-pick') && !html.includes('list-new'))
   assert.ok(header(stateOf({ popover: 'lists' }), NOW).includes('class="popover lists-popover"'))
+})
+
+test('groups render in sorted order with ungrouped last and support collapsing', () => {
+  const html = list(stateOf(), NOW, KINDS)
+  assert.ok(html.indexOf('data-group="orca"') < html.indexOf('data-group="web"'))
+  assert.ok(html.indexOf('data-group="web"') < html.indexOf('data-group=""'))
+  assert.ok(html.includes('未分组'))
+  assert.ok(html.includes('data-act="group-open"'))
+  assert.ok(html.includes('data-act="group-add"') && html.includes('data-value="web"'))
+
+  const collapsed = list(stateOf({ prefs: { ...DEFAULT_PREFS, collapsedGroups: ['web'] } }), NOW, KINDS)
+  assert.ok(collapsed.includes('class="todo-group collapsed" data-group="web"'))
+  assert.ok(!collapsed.includes('data-id="c"'))
+  assert.ok(collapsed.includes('data-id="a"'))
 })
 
 test('the filter lists projects with tasks and every priority, ticked unless hidden', () => {
@@ -149,17 +148,28 @@ test('the summary counts what shows and offers to clear done tasks in view', () 
   assert.ok(sorting.includes('data-act="sort" data-value="due"'))
 })
 
-test('the composer shows only when adding, with the draft in it', () => {
+test('the composer shows as a floating sheet with backdrop when adding, and folds secondary fields', () => {
   assert.equal(composer(stateOf()), '')
-  const html = composer(stateOf({ adding: true, draft: { ...EMPTY_FORM, text: 'a <b>', project: 'web', priority: 'high' } }))
+  const html = composer(stateOf({ adding: true, draft: { ...EMPTY_FORM, title: 'New task', text: 'a <b>', project: 'web', priority: 'high' } }))
+  assert.ok(html.includes('class="composer-backdrop" data-act="form-cancel" data-scope="add"'))
+  assert.ok(html.includes('class="composer composer-sheet"'))
+  assert.ok(html.includes('新建待办 · web'))
+  assert.ok(html.includes('data-input="todoTitle" data-scope="add"') && html.includes('value="New task"'))
   assert.ok(html.includes('>a &lt;b&gt;</textarea>'))
-  assert.ok(html.includes('placeholder="Title, e.g. Fix the login redirect&#10;Details or a checklist. Type / for formatting."'))
+  // Secondary fields (status, tags) are folded by default until expanded or filled.
+  assert.ok(!html.includes('data-input="status"'))
+  assert.ok(!html.includes('data-input="tags"'))
+  assert.ok(html.includes('data-act="form-more" data-scope="add"'))
   assert.ok(html.includes('<option value="p:web" selected>web</option>'))
   assert.ok(html.includes('<option value="high" selected>High</option>'))
   assert.ok(html.includes('data-act="form-submit" data-scope="add" >Add</button>'))
-  assert.ok(html.includes('data-input="tags" data-scope="add"'))
   assert.ok(html.includes('class="field date unset" type="date" data-input="due" data-scope="add"'))
-  const filled = composer(stateOf({ adding: true, draft: { ...EMPTY_FORM, text: 'x', tags: 'bug, "ui"', due: '2026-03-09' } }))
+
+  const expanded = composer(stateOf({ adding: true, draft: { ...EMPTY_FORM, title: 'x', showMore: true } }))
+  assert.ok(expanded.includes('data-input="status" data-scope="add"'))
+  assert.ok(expanded.includes('data-input="tags" data-scope="add"'))
+
+  const filled = composer(stateOf({ adding: true, draft: { ...EMPTY_FORM, title: 'x', tags: 'bug, "ui"', due: '2026-03-09' } }))
   assert.ok(filled.includes('value="bug, &quot;ui&quot;"'))
   assert.ok(filled.includes('class="field date" type="date" data-input="due" data-scope="add" aria-label="Due day" value="2026-03-09"'))
   assert.ok(composer(stateOf({ adding: true })).includes('data-scope="add" disabled>Add</button>'))
@@ -178,16 +188,18 @@ test('a form offers a hand-typed project, keeps a vanished one, and previews', (
   assert.ok(preview.includes('<strong>b</strong>') && !preview.includes('<textarea'))
 })
 
-test('rows show the task as Markdown, escaped, with its priority, project and age', () => {
+test('rows show the task as Markdown, escaped, with its priority, group and age', () => {
   const html = list(stateOf(), NOW, KINDS)
   assert.equal(count(html, '<li class="row'), 3)
-  // Most pressing first.
-  assert.ok(html.indexOf('data-id="c"') < html.indexOf('data-id="a"'))
+  // Named groups sorted alphabetically (`orca` before `web`), ungrouped last.
+  assert.ok(html.indexOf('data-id="a"') < html.indexOf('data-id="c"'))
+  assert.ok(html.indexOf('data-id="c"') < html.indexOf('data-id="d"'))
   assert.ok(html.includes('<strong>login</strong>'))
   assert.ok(html.includes('data-act="box" data-box="0" data-id="c"'))
-  // The row carries its priority, which colours its left edge.
-  assert.ok(html.includes('<li class="row priority-urgent" data-id="c">') && html.includes('Urgent'))
-  assert.ok(html.includes('2d ago') && html.includes('5m ago'))
+  // The row carries its priority, status pill, and creation age tooltip.
+  assert.ok(html.includes('<li class="row priority-urgent status-todo" data-id="c" title="创建于 2d ago">') && html.includes('Urgent'))
+  assert.ok(html.includes('class="status-pill status-todo"') && html.includes('待办'))
+  assert.ok(html.includes('title="创建于 2d ago"') && html.includes('title="创建于 5m ago"'))
   assert.ok(html.includes('&lt;img src=x onerror=alert(1)&gt;'))
   assert.ok(!html.includes('<img'))
   assert.ok(html.includes('aria-label="Mark done &quot;Write docs&quot;"'))
@@ -199,8 +211,16 @@ test('rows show the task as Markdown, escaped, with its priority, project and ag
 
 test('a done row can be reopened', () => {
   const html = list(stateOf({ prefs: { ...DEFAULT_PREFS, view: 'done' } }), NOW, KINDS)
-  assert.ok(html.includes('<li class="row priority-none done"'))
+  assert.ok(html.includes('<li class="row priority-none status-done done"'))
+  assert.ok(html.includes('class="status-pill status-done"') && html.includes('已完成'))
   assert.ok(html.includes('aria-label="Reopen &quot;Ship it&quot;"'))
+})
+
+test('status popover lets switching between todo, doing, and done', () => {
+  const html = list(stateOf({ row: { kind: 'status', id: 'c' } }), NOW, KINDS)
+  assert.ok(html.includes('data-act="set-status" data-id="c" data-value="todo"'))
+  assert.ok(html.includes('data-act="set-status" data-id="c" data-value="doing"') && html.includes('进行中'))
+  assert.ok(html.includes('data-act="set-status" data-id="c" data-value="done"') && html.includes('已完成'))
 })
 
 test('a row\'s menu offers its actions, and opening the project only for an Orca project', () => {
@@ -211,13 +231,8 @@ test('a row\'s menu offers its actions, and opening the project only for an Orca
   // "orca" is a name typed by hand: there is nothing to open.
   const typed = list(stateOf({ row: { kind: 'menu', id: 'a' } }), NOW, KINDS)
   assert.ok(typed.includes('data-act="edit" data-id="a"') && !typed.includes('data-act="jump"'))
-  // Moving to another list is only offered when there is one.
+  // Multi-list was removed in favor of single-page groups.
   assert.ok(!typed.includes('data-act="move-list"'))
-  const prefs = { ...DEFAULT_PREFS, lists: [...DEFAULT_PREFS.lists, { id: 'work', title: 'Work' }] }
-  assert.ok(list(stateOf({ prefs, row: { kind: 'menu', id: 'a' } }), NOW, KINDS).includes('data-act="move-list" data-id="a"'))
-  const moving = list(stateOf({ prefs, row: { kind: 'move', id: 'a' } }), NOW, KINDS)
-  assert.ok(moving.includes('data-act="move-to" data-id="a" data-value="work"'))
-  assert.ok(!moving.includes('data-value="default"'))
 })
 
 test('a row can be edited in place, asked about before deleting, and offer its workspaces', () => {
@@ -235,30 +250,67 @@ test('a row can be edited in place, asked about before deleting, and offer its w
   assert.ok(jumping.includes('web (main)'))
 })
 
-test('sending lists running agents and, for a new one, the agent and workspace', () => {
+test('picker supports one-click bind for existing sessions and a clean launch sub-view', () => {
   const start = startSend(projects, seed[2])
   const loading = list(stateOf({ row: { kind: 'send', id: 'c', send: start } }), NOW, KINDS)
   assert.ok(loading.includes('Looking for agents'))
 
   const agents = [{ terminalId: 't1', title: 'Fix login', agent: 'codex', workspaceId: 'web-fix' }]
   const send = withAgents(projects, start, agents, seed[2])
-  const running = list(stateOf({ row: { kind: 'send', id: 'c', send } }), NOW, KINDS)
-  assert.ok(running.includes('aria-checked="true" data-act="send-target" data-value="|t1"'))
-  assert.ok(running.includes('codex · web / fix-login'))
-  assert.ok(!running.includes('data-input="send-workspace"'))
-  assert.ok(running.includes('data-act="send-submit" data-id="c" >Send</button>'))
+  // Pick mode: one-click bind rows + launch entry, no confirmation buttons or missing-body box.
+  const picking = list(stateOf({ row: { kind: 'send', id: 'c', send } }), NOW, KINDS)
+  assert.ok(picking.includes('data-act="bind-session" data-id="c" data-value="|t1"'))
+  assert.ok(picking.includes('codex · web / fix-login'))
+  assert.ok(picking.includes('data-act="enter-launch"'))
+  assert.ok(!picking.includes('data-input="send-workspace"'))
+  assert.ok(!picking.includes('data-act="send-submit"'))
 
-  const fresh = list(stateOf({ row: { kind: 'send', id: 'c', send: { ...send, target: NEW_AGENT } } }), NOW, KINDS)
-  assert.ok(fresh.includes('<option value="|web-main" selected>'))
-  assert.ok(fresh.includes('<option value="claude" selected>Claude Code</option>'))
+  const mixed = withAgents(
+    projects,
+    start,
+    [
+      ...agents,
+      { terminalId: 'orca_session_id:s1', kind: 'chat', title: 'Other task', agent: 'antigravity', workspaceId: 'other-ws', workspaceName: 'other' }
+    ],
+    seed[2]
+  )
+  const scoped = list(stateOf({ row: { kind: 'send', id: 'c', send: mixed } }), NOW, KINDS)
+  assert.ok(scoped.includes('点选已有会话绑定（web）'))
+  assert.ok(scoped.includes('其他工作区 (1)'))
+  assert.ok(!scoped.includes('Other task'))
+  const expanded = list(stateOf({ row: { kind: 'send', id: 'c', send: { ...mixed, showAll: true } } }), NOW, KINDS)
+  assert.ok(expanded.includes('Other task'))
+  assert.ok(expanded.includes('仅看 web'))
 
-  const nowhere = list(stateOf({ projects: [], row: { kind: 'send', id: 'c', send: { ...send, agents: [], target: NEW_AGENT } } }), NOW, KINDS)
-  assert.ok(nowhere.includes('no workspace') && nowhere.includes('data-id="c" disabled>Send'))
-  const busy = list(stateOf({ row: { kind: 'send', id: 'c', send: { ...send, busy: true } } }), NOW, KINDS)
-  assert.ok(busy.includes('disabled>Sending…'))
+  // Launch mode with body present: shows selects, preview, and enabled launch button.
+  const launchWithBody = list(stateOf({ row: { kind: 'send', id: 'c', send: { ...send, mode: 'launch' } } }), NOW, KINDS)
+  assert.ok(launchWithBody.includes('data-act="back-pick"'))
+  assert.ok(launchWithBody.includes('<option value="|web-main" selected>'))
+  assert.ok(launchWithBody.includes('<option value="antigravity" selected>Antigravity</option>'))
+  assert.ok(launchWithBody.includes('class="prompt-preview"'))
+  assert.ok(launchWithBody.includes('data-act="send-submit" data-id="c" >启动执行</button>'))
+
+  const nowhere = list(stateOf({ projects: [], row: { kind: 'send', id: 'c', send: { ...send, mode: 'launch', agents: [] } } }), NOW, KINDS)
+  assert.ok(nowhere.includes('no workspace') && nowhere.includes('data-id="c" disabled>启动执行'))
+  const busy = list(stateOf({ row: { kind: 'send', id: 'c', send: { ...send, mode: 'launch', busy: true } } }), NOW, KINDS)
+  assert.ok(busy.includes('disabled>Starting…'))
+
+  // Launch mode with missing body: shows warning, inline textarea, and title-only fallback.
+  const noBodySend = withAgents(projects, startSend(projects, seed[0]), agents, seed[0])
+  const warned = list(stateOf({ row: { kind: 'send', id: 'a', send: { ...noBodySend, mode: 'launch' } } }), NOW, KINDS)
+  assert.ok(warned.includes('missing-body-box') && warned.includes('data-input="send-body"'))
+  assert.ok(warned.includes('data-act="send-title-only" data-id="a"') && warned.includes('仍按标题启动'))
+  assert.ok(warned.includes('data-act="send-submit" data-id="a" disabled>启动执行</button>'))
+  const supplemented = list(
+    stateOf({ row: { kind: 'send', id: 'a', send: { ...noBodySend, mode: 'launch', bodyDraft: '补充具体需求说明' } } }),
+    NOW,
+    KINDS
+  )
+  assert.ok(supplemented.includes('data-act="send-submit" data-id="a" >保存并启动</button>'))
+  assert.ok(!supplemented.includes('data-act="send-title-only"'))
 })
 
-test('a card shows tags, the due day, progress on its task boxes, and where it was sent', () => {
+test('a card shows tags, the due day, progress on its task boxes, and clickable bound agent jump pill', () => {
   const todos: Todo[] = [
     {
       id: 'x',
@@ -267,9 +319,10 @@ test('a card shows tags, the due day, progress on its task boxes, and where it w
       createdAt: NOW,
       tags: ['rel<1>'],
       due: addDays(dayOf(NOW), 1),
-      agent: { terminalId: 't1', title: 'Fix <it>', sentAt: NOW, state: 'working', started: true }
+      agent: { terminalId: 't1', title: 'Fix <it>', workspaceName: 'web', sentAt: NOW, state: 'working', started: true }
     },
-    { id: 'y', text: 'From inbox', done: false, createdAt: NOW, due: addDays(dayOf(NOW), -2), origin: 'agent', agent: { terminalId: 't2', title: 'Idle', sentAt: NOW, state: 'done' } }
+    { id: 'y', text: 'From inbox', done: false, createdAt: NOW, due: addDays(dayOf(NOW), -2), origin: 'agent', agent: { terminalId: 't2', title: 'Idle', sentAt: NOW, state: 'done' } },
+    { id: 'z', text: 'Unbound task', done: false, createdAt: NOW }
   ]
   const html = list(stateOf({ todos }), NOW, KINDS)
   assert.ok(html.includes('data-act="tag" data-value="rel&lt;1&gt;"'))
@@ -277,23 +330,27 @@ test('a card shows tags, the due day, progress on its task boxes, and where it w
   assert.ok(html.includes('class="meta-item due due-soon"') && html.includes('Tomorrow'))
   assert.ok(html.includes('class="meta-item due due-overdue"') && html.includes('2d overdue'))
   assert.ok(html.includes('title="1 of 3 done"') && html.includes('style="width:33%"') && html.includes('1/3'))
-  assert.ok(html.includes('class="meta-item agent agent-working" title="Sent to Fix &lt;it&gt;"'))
+  assert.ok(html.includes('class="agent-jump-pill agent-working" type="button" data-act="agent-jump" data-id="x"'))
+  assert.ok(html.includes('title="点击跳转到 web · Fix &lt;it&gt;"'))
   assert.ok(html.includes('<span class="agent-state">working</span>'))
   // An agent that was idle when it got the to-do is not reported as finished.
-  assert.ok(html.includes('class="meta-item agent" title="Sent to Idle"'))
+  assert.ok(html.includes('class="agent-jump-pill" type="button" data-act="agent-jump" data-id="y"'))
   assert.ok(html.includes('from an agent'))
+  // Unbound card offers the single bottom bind/dispatch slot, rendered first in the left meta group.
+  assert.ok(html.includes('<div class="meta-left"><button class="agent-jump-pill agent-working" type="button" data-act="agent-jump" data-id="x"'))
+  assert.ok(html.includes('<div class="meta-left"><button class="agent-slot-btn" type="button" data-act="send" data-id="z"'))
 })
 
-test('a long to-do is folded until it is opened', () => {
-  const long = Array.from({ length: 12 }, (_, i) => `line ${i}`).join('\n')
-  assert.equal(isLong(long), true)
+test('a long to-do body is folded to 2-line preview until opened', () => {
+  const body = Array.from({ length: 5 }, (_, i) => `line ${i}`).join('\n')
+  assert.equal(isLong(body), true)
   assert.equal(isLong('short'), false)
-  assert.equal(isLong('x'.repeat(600)), true)
-  const todos: Todo[] = [{ id: 'l', text: long, done: false, createdAt: NOW }]
+  assert.equal(isLong('x'.repeat(120)), true)
+  const todos: Todo[] = [{ id: 'l', title: 'Long task', body, text: `Long task\n\n${body}`, done: false, createdAt: NOW }]
   const folded = list(stateOf({ todos }), NOW, KINDS)
-  assert.ok(folded.includes('<div class="md folded">') && folded.includes('>Show more</button>'))
+  assert.ok(folded.includes('<div class="md body-preview folded">') && folded.includes('>Show more</button>'))
   const opened = list(stateOf({ todos, expanded: ['l'] }), NOW, KINDS)
-  assert.ok(opened.includes('<div class="md">') && opened.includes('>Show less</button>'))
+  assert.ok(opened.includes('<div class="md body-preview">') && opened.includes('>Show less</button>'))
   assert.ok(!list(stateOf(), NOW, KINDS).includes('data-act="fold"'))
 })
 
@@ -329,4 +386,48 @@ test('the toast shows a message, escaped', () => {
   assert.ok(html.includes('class="toast danger"') && html.includes('a &lt;b&gt;'))
   assert.ok(!html.includes('data-act="undo"'))
   assert.ok(toast(stateOf({ toast: { tone: 'neutral', text: 'Deleted.', undo: [] } })).includes('data-act="undo">Undo</button>'))
+})
+
+test('feishu sync button appears only when available and enabled, and feishu tasks show a clickable link pill', () => {
+  assert.ok(!header(stateOf(), NOW).includes('data-act="feishu-sync"'))
+  assert.ok(
+    !header(stateOf({ feishu: { available: false, enabled: true, syncing: false, reason: 'not-installed' } }), NOW).includes(
+      'data-act="feishu-sync"'
+    )
+  )
+  const readyHeader = header(
+    stateOf({ feishu: { available: true, enabled: true, syncing: false, lastSyncAt: NOW - 5 * 60_000 } }),
+    NOW
+  )
+  assert.ok(readyHeader.includes('data-act="feishu-sync"'))
+  assert.ok(readyHeader.includes('5m ago'))
+
+  const feishuTodo: Todo = {
+    id: 'ft-1',
+    title: 'Feishu task',
+    text: 'Feishu task',
+    done: false,
+    createdAt: NOW,
+    project: '飞书任务',
+    feishu: { guid: 'g-1', url: 'https://applink.larkoffice.com/client/todo/detail?guid=g-1' }
+  }
+  const doneFeishuTodo: Todo = {
+    id: 'ft-2',
+    title: 'Done feishu task',
+    text: 'Done feishu task',
+    done: true,
+    createdAt: NOW,
+    project: '飞书任务',
+    feishu: { guid: 'g-2', url: 'https://applink.larkoffice.com/client/todo/detail?guid=g-2' }
+  }
+  const rendered = list(stateOf({ todos: [feishuTodo, doneFeishuTodo], prefs: { ...DEFAULT_PREFS, view: 'all' } }), NOW, KINDS)
+  assert.ok(rendered.includes('data-group="飞书任务"'))
+  assert.ok(
+    rendered.includes(
+      '<div class="meta-right"><button class="feishu-link-btn" type="button" data-act="link" data-href="https://applink.larkoffice.com/client/todo/detail?guid=g-1"'
+    )
+  )
+  // Done card without bound agent hides the `+ Agent` button.
+  assert.ok(rendered.includes('data-act="send" data-id="ft-1"'))
+  assert.ok(!rendered.includes('data-act="send" data-id="ft-2"'))
 })

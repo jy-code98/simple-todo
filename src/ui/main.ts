@@ -4,14 +4,15 @@
 import { completeTaskBox, continueList } from '../core/markdown.ts'
 import { toggleTaskBox } from '../core/markdownHtml.ts'
 import { applySlash, matchSlash, slashQuery } from '../core/slash.ts'
-import { dayOf, parseTodos } from '../core/todos.ts'
+import { agentPromptOf, bodyOf, composeTodoText, dayOf, headingOf, parseTodos, statusOf } from '../core/todos.ts'
 import { exportJson, exportMarkdown, importFile, inboxInstructions } from '../core/transfer.ts'
-import { DEFAULT_LIST, PRIORITIES, TODOS_KEY, type Priority, type Todo } from '../core/types.ts'
+import { DEFAULT_LIST, PRIORITIES, TODOS_KEY, type Priority, type Todo, type TodoStatus } from '../core/types.ts'
 import type { Outcome } from '../protocol.ts'
 import {
   addList,
   addTodo,
   agentKey,
+  autoProjectOnAgent,
   canSend,
   currentList,
   EMPTY_FORM,
@@ -27,14 +28,17 @@ import {
   parseDraft,
   parsePrefs,
   patchTodo,
+  projectOfAgent,
   removeList,
   removeTodos,
   renameList,
   setArchived,
   setDone,
   setList,
+  setStatus,
   startSend,
   toggled,
+  unbindAgent,
   updateTodo,
   visibleTodos,
   withAgents,
@@ -58,6 +62,7 @@ const AGE_REFRESH_MS = 60_000
 
 /** Agents Orca can launch, by the id `agent.launch` takes. */
 const AGENT_KINDS = [
+  { value: 'antigravity', label: 'Antigravity' },
   { value: 'claude', label: 'Claude Code' },
   { value: 'codex', label: 'Codex' },
   { value: 'gemini', label: 'Gemini' },
@@ -218,14 +223,21 @@ function updateMenu(field: HTMLTextAreaElement): void {
   closeMenu()
 }
 
+/** Updates the form's submit button from its current title and body. */
+function syncFormSubmit(scope: string, formEl: Element | null): void {
+  const form = formIn(scope)
+  const submit = formEl?.querySelector<HTMLButtonElement>('[data-act="form-submit"]')
+  if (submit && form) {
+    submit.disabled = !form.title.trim() && !form.text.trim()
+  }
+}
+
 /** Takes a text box's value into its form after the script changed it. */
 function syncText(field: HTMLTextAreaElement): void {
-  changeForm(field.dataset.scope ?? '', { text: field.value })
+  const scope = field.dataset.scope ?? ''
+  changeForm(scope, { text: field.value })
   grow(field)
-  const submit = field.closest('.form')?.querySelector<HTMLButtonElement>('[data-act="form-submit"]')
-  if (submit) {
-    submit.disabled = !field.value.trim()
-  }
+  syncFormSubmit(scope, field.closest('.form'))
 }
 
 // A press, not a click: the text box must keep its focus and caret.
@@ -316,6 +328,56 @@ async function loadProjects(): Promise<void> {
   }
 }
 
+async function syncFeishuNow(): Promise<void> {
+  if (state.feishu?.syncing) {
+    return
+  }
+  state.feishu = {
+    ...(state.feishu ?? { available: true, enabled: true, syncing: true }),
+    syncing: true
+  }
+  render(['header'])
+  const outcome = await ask(orca.plugin.request('feishu.sync'))
+  if (!outcome.ok) {
+    const status = await orca.plugin.request('feishu.status').catch(() => null)
+    if (status) {
+      state.feishu = status
+    } else if (state.feishu) {
+      state.feishu = { ...state.feishu, syncing: false, lastError: outcome.error }
+    }
+    render(['header'])
+    showToast('danger', `飞书同步失败：${outcome.error}`)
+    return
+  }
+  state.feishu = outcome.status
+  render(['header'])
+  const parts = [
+    outcome.added > 0 ? `新增 ${outcome.added} 条` : '',
+    outcome.updated > 0 ? `更新 ${outcome.updated} 条` : '',
+    outcome.completed > 0 ? `完成 ${outcome.completed} 条` : ''
+  ].filter(Boolean)
+  showToast(parts.length > 0 ? 'success' : 'neutral', parts.length > 0 ? `已同步飞书：${parts.join('，')}` : '飞书任务已是最新')
+}
+
+async function writeBackFeishuDone(todo: Todo, done: boolean): Promise<void> {
+  if (!todo.feishu?.guid || !state.feishu?.available || !state.feishu.enabled) {
+    return
+  }
+  const outcome = await ask(orca.plugin.request('feishu.setDone', { guid: todo.feishu.guid, done }))
+  if (!outcome.ok) {
+    showToast('danger', `飞书状态回写失败：${outcome.error}`)
+    return
+  }
+  showToast('neutral', done ? '已同步完成状态到飞书' : '已在飞书重新打开该任务')
+}
+
+function dismissFeishuTodos(todos: readonly Todo[]): void {
+  const guids = todos.map((item) => item.feishu?.guid).filter((guid): guid is string => Boolean(guid))
+  if (guids.length > 0) {
+    void ask(orca.plugin.request('feishu.dismiss', { guids }))
+  }
+}
+
 // --- forms ---------------------------------------------------------------------------------
 
 function formIn(scope: string): TaskForm | null {
@@ -340,7 +402,7 @@ function newId(): string {
 
 function submitForm(scope: string): void {
   const form = formIn(scope)
-  if (!form || !form.text.trim()) {
+  if (!form || (!form.title.trim() && !form.text.trim())) {
     return
   }
   if (scope === 'add') {
@@ -351,8 +413,12 @@ function submitForm(scope: string): void {
     save(DRAFT_KEY, state.draft)
     state.adding = false
   } else if (form.id) {
-    setTodos(updateTodo(state.todos, form.id, form))
+    const prev = todoOf(form.id)
+    setTodos(updateTodo(state.todos, form.id, form, Date.now()))
     state.row = null
+    if (prev && prev.done !== (form.status === 'done')) {
+      void writeBackFeishuDone(prev, form.status === 'done')
+    }
   }
   render()
 }
@@ -389,67 +455,154 @@ async function openSend(todo: Todo): Promise<void> {
   render(['list'])
 }
 
-async function submitSend(todo: Todo): Promise<void> {
+async function submitSend(todo: Todo, options: { allowTitleOnly?: boolean } = {}): Promise<void> {
   if (state.row?.kind !== 'send' || !canSend(state.projects, state.row.send)) {
     return
   }
   const send = state.row.send
+  const workspace = findWorkspace(state.projects, send.workspace)
+  if (!workspace) {
+    return
+  }
+  const existingBody = bodyOf(todo).trim()
+  const draftedBody = (send.bodyDraft ?? '').trim()
+  const effectiveBody = existingBody || draftedBody
+  if (!effectiveBody && !options.allowTitleOnly) {
+    showToast('neutral', '请先补充正文说明，或点击“仍按标题启动”。')
+    return
+  }
+
+  let currentTodo = todo
+  // Persist the newly supplemented body right back onto the to-do so it is not lost.
+  if (!existingBody && draftedBody) {
+    const title = headingOf(todo)
+    const nextText = composeTodoText(title, draftedBody)
+    setTodos(patchTodo(state.todos, todo.id, { title, body: draftedBody, text: nextText }))
+    currentTodo = todoOf(todo.id) ?? { ...todo, title, body: draftedBody, text: nextText }
+  }
+
+  const prompt = agentPromptOf(currentTodo, effectiveBody)
   state.row = { ...state.row, send: { ...send, busy: true } }
   render(['list'])
 
-  const toNew = send.target === NEW_AGENT
-  const workspace = findWorkspace(state.projects, send.workspace)
-  const agent = send.agents?.find((candidate) => agentKey(candidate) === send.target)
-  const outcome: Outcome<{ terminalId?: string }> =
-    toNew && workspace
-      ? await ask(
-          orca.plugin.request('agent.launch', {
-            ...workspaceRef(workspace),
-            agent: state.prefs.agentKind,
-            prompt: todo.text
-          })
-        )
-      : agent
-        ? await ask(
-            orca.plugin.request('agent.send', {
-              terminalId: agent.terminalId,
-              ...(agent.environment ? { environmentId: agent.environment.id } : {}),
-              prompt: todo.text
-            })
-          )
-        : { ok: false, error: 'That agent is no longer listed.' }
+  const outcome: Outcome<{ terminalId?: string }> = await ask(
+    orca.plugin.request('agent.launch', {
+      ...workspaceRef(workspace),
+      agent: state.prefs.agentKind,
+      prompt
+    })
+  )
 
   const stillOpen = state.row?.kind === 'send' && state.row.id === todo.id
   if (!outcome.ok) {
     if (state.row?.kind === 'send' && stillOpen) {
-      // Left open, so another agent can be picked.
       state.row = { ...state.row, send: { ...state.row.send, busy: false } }
       render(['list'])
     }
-    showToast('danger', `Could not send the to-do: ${outcome.error}`)
+    showToast('danger', `无法启动新 Agent: ${outcome.error}`)
     return
   }
-  // Remember who has it, so the card can show what that agent is doing.
-  const terminalId = toNew ? outcome.terminalId : agent?.terminalId
-  const environmentId = toNew ? workspace?.environment?.id : agent?.environment?.id
-  if (terminalId) {
+  // Bind the newly launched agent and move a `todo` task into `doing` automatically.
+  const patch: Partial<Todo> = {}
+  if (outcome.terminalId) {
     const kind = AGENT_KINDS.find((candidate) => candidate.value === state.prefs.agentKind)
-    setTodos(
-      patchTodo(state.todos, todo.id, {
-        agent: {
-          terminalId,
-          ...(environmentId ? { environmentId } : {}),
-          title: toNew ? (kind?.label ?? state.prefs.agentKind) : (agent?.title ?? 'Agent'),
-          sentAt: Date.now()
-        }
-      })
-    )
+    patch.agent = {
+      terminalId: outcome.terminalId,
+      ...(workspace.environment ? { environmentId: workspace.environment.id } : {}),
+      title: kind?.label ?? state.prefs.agentKind,
+      agent: state.prefs.agentKind,
+      workspaceId: workspace.id,
+      workspaceName: workspace.name,
+      sentAt: Date.now()
+    }
+  }
+  if (statusOf(currentTodo) === 'todo') {
+    patch.status = 'doing'
+    patch.done = false
+  }
+  const ownerProject =
+    state.projects.find((project) =>
+      project.workspaces.some(
+        (candidate) =>
+          candidate.id === workspace.id && (candidate.environment?.id ?? '') === (workspace.environment?.id ?? '')
+      )
+    )?.name ?? workspace.name
+  const movedProject = autoProjectOnAgent(currentTodo, ownerProject)
+  if (movedProject) {
+    patch.project = movedProject
+  }
+  if (Object.keys(patch).length > 0) {
+    setTodos(patchTodo(state.todos, todo.id, patch))
   }
   if (stillOpen) {
     state.row = null
   }
+  render()
+  showToast(
+    'success',
+    movedProject
+      ? `已在「${workspace.name}」启动新 Agent 执行，并归入「${movedProject}」`
+      : `已在「${workspace.name}」启动新 Agent 执行`
+  )
+}
+
+function submitBindSession(todo: Todo, targetKey: string): void {
+  if (state.row?.kind !== 'send' || state.row.send.busy) {
+    return
+  }
+  const agent = state.row.send.agents?.find((candidate) => agentKey(candidate) === targetKey)
+  if (!agent) {
+    showToast('danger', '该会话已不在运行列表中。')
+    return
+  }
+  const normalizedState =
+    agent.state === 'working' || agent.state === 'blocked' || agent.state === 'waiting' || agent.state === 'done'
+      ? agent.state
+      : undefined
+  const movedProject = autoProjectOnAgent(todo, projectOfAgent(state.projects, agent)?.name ?? agent.workspaceName)
+  // One-click bind: attach the agent link without sending any prompt or changing workflow status.
+  setTodos(
+    patchTodo(state.todos, todo.id, {
+      ...(movedProject ? { project: movedProject } : {}),
+      agent: {
+        terminalId: agent.terminalId,
+        ...(agent.environment ? { environmentId: agent.environment.id } : {}),
+        title: agent.title,
+        agent: agent.agent,
+        ...(agent.workspaceId ? { workspaceId: agent.workspaceId } : {}),
+        ...(agent.workspaceName ? { workspaceName: agent.workspaceName } : {}),
+        ...(normalizedState ? { state: normalizedState } : {})
+      }
+    })
+  )
+  state.row = null
   render(['list'])
-  showToast('success', toNew ? 'Started a new agent with the to-do.' : 'Sent the to-do to the agent.')
+  showToast('success', movedProject ? `已绑定到「${agent.title}」并归入「${movedProject}」` : `已绑定到「${agent.title}」`)
+}
+
+async function jumpToAgent(todo: Todo): Promise<void> {
+  const link = todo.agent
+  if (!link) {
+    return
+  }
+  const outcome = await ask(
+    orca.plugin.request('agent.focus', {
+      terminalId: link.terminalId,
+      ...(link.environmentId ? { environmentId: link.environmentId } : {}),
+      ...(link.workspaceId ? { workspaceId: link.workspaceId } : {}),
+      ...(link.workspaceName ? { workspaceName: link.workspaceName } : todo.project ? { workspaceName: todo.project } : {})
+    })
+  )
+  if (!outcome.ok) {
+    showToast('danger', `无法跳转到「${link.title}」: ${outcome.error}`)
+    return
+  }
+  if (outcome.how === 'workspace') {
+    const where = outcome.workspaceName ?? link.workspaceName ?? todo.project
+    showToast('neutral', where ? `已切到「${where}」，请查看会话「${link.title}」` : `已打开工作区，请查看会话「${link.title}」`)
+  } else {
+    showToast('neutral', `已跳转到「${link.title}」`)
+  }
 }
 
 async function openWorkspace(key: string): Promise<void> {
@@ -726,7 +879,7 @@ function openComposer(): void {
   state.adding = true
   state.popover = null
   render(['header', 'composer'])
-  focusField('text', 'add')
+  focusField('todoTitle', 'add')
 }
 
 document.addEventListener('focusout', (event) => {
@@ -793,13 +946,15 @@ function onAct(act: string, target: HTMLElement): void {
         exportMarkdown(state.todos, currentList(state.prefs))
       )
     case 'export-json':
-      return saveFile('simple-todo-backup.json', 'application/json', exportJson(state.todos, state.prefs.lists, Date.now()))
+      return saveFile('devtodo-backup.json', 'application/json', exportJson(state.todos, state.prefs.lists, Date.now()))
     case 'import':
       state.popover = null
       render(['header'])
       return (document.getElementById('import-file') as HTMLInputElement).click()
     case 'copy-inbox':
       return void copyInboxInstructions()
+    case 'feishu-sync':
+      return void syncFeishuNow()
     case 'search-toggle':
       return setSearching(!state.searching)
     case 'form-submit':
@@ -810,6 +965,14 @@ function onAct(act: string, target: HTMLElement): void {
       const form = formIn(scope)
       if (form) {
         changeForm(scope, { preview: !form.preview })
+        render(scope === 'add' ? ['composer'] : ['list'])
+      }
+      return
+    }
+    case 'form-more': {
+      const form = formIn(scope)
+      if (form) {
+        changeForm(scope, { showMore: !form.showMore })
         render(scope === 'add' ? ['composer'] : ['list'])
       }
       return
@@ -878,10 +1041,10 @@ function onAct(act: string, target: HTMLElement): void {
       state.confirmClear = false
       const before = state.todos
       // Only the done to-dos in view: a filter or search narrows what is cleared.
-      const ids = shownTodos()
-        .filter((item) => item.done)
-        .map((item) => item.id)
+      const doomed = shownTodos().filter((item) => item.done)
+      const ids = doomed.map((item) => item.id)
       setTodos(removeTodos(before, ids))
+      dismissFeishuTodos(doomed)
       render()
       return showToast('neutral', `Deleted ${ids.length} done ${ids.length === 1 ? 'to-do' : 'to-dos'}.`, before)
     }
@@ -943,9 +1106,11 @@ function onAct(act: string, target: HTMLElement): void {
 
     case 'done':
       if (todo) {
-        setTodos(setDone(state.todos, todo.id, !todo.done, Date.now()))
+        const nextDone = !todo.done
+        setTodos(setDone(state.todos, todo.id, nextDone, Date.now()))
         state.row = null
         render()
+        void writeBackFeishuDone(todo, nextDone)
       }
       return
     case 'move-up':
@@ -965,7 +1130,24 @@ function onAct(act: string, target: HTMLElement): void {
       if (todo) {
         state.row = { kind: 'edit', id: todo.id, form: formOf(todo) }
         render(['list'])
-        focusField('text', 'edit')
+        focusField('todoTitle', 'edit')
+      }
+      return
+    case 'status-menu': {
+      const id = target.dataset.id
+      state.popover = null
+      state.row = state.row?.kind === 'status' && state.row.id === id ? null : id ? { kind: 'status', id } : null
+      return render(['header', 'summary', 'list'])
+    }
+    case 'set-status':
+      if (todo && (value === 'todo' || value === 'doing' || value === 'done')) {
+        const nextDone = value === 'done'
+        setTodos(setStatus(state.todos, todo.id, value as TodoStatus, Date.now()))
+        state.row = null
+        render()
+        if (todo.done !== nextDone) {
+          void writeBackFeishuDone(todo, nextDone)
+        }
       }
       return
     case 'delete':
@@ -978,6 +1160,7 @@ function onAct(act: string, target: HTMLElement): void {
       if (todo) {
         const before = state.todos
         setTodos(removeTodos(before, [todo.id]))
+        dismissFeishuTodos([todo])
         state.row = null
         render()
         showToast('neutral', 'Deleted.', before)
@@ -999,9 +1182,39 @@ function onAct(act: string, target: HTMLElement): void {
 
     case 'open-workspace':
       return void openWorkspace(value)
-    case 'send-target':
+    case 'group-toggle':
+      setPrefs({ collapsedGroups: toggled(state.prefs.collapsedGroups, value) })
+      return render(['list'])
+    case 'group-add':
+      state.adding = true
+      state.popover = null
+      state.draft = { ...EMPTY_FORM, project: value }
+      saveDraftSoon()
+      render(['header', 'composer'])
+      focusField('todoTitle', 'add')
+      return
+    case 'group-open':
+      return void openWorkspace(value)
+    case 'bind-session':
+      if (todo) {
+        submitBindSession(todo, value)
+      }
+      return
+    case 'enter-launch':
       if (state.row?.kind === 'send') {
-        state.row = { ...state.row, send: { ...state.row.send, target: value } }
+        state.row = { ...state.row, send: { ...state.row.send, mode: 'launch' } }
+        render(['list'])
+      }
+      return
+    case 'back-pick':
+      if (state.row?.kind === 'send') {
+        state.row = { ...state.row, send: { ...state.row.send, mode: 'pick' } }
+        render(['list'])
+      }
+      return
+    case 'send-toggle-all':
+      if (state.row?.kind === 'send') {
+        state.row = { ...state.row, send: { ...state.row.send, showAll: !state.row.send.showAll } }
         render(['list'])
       }
       return
@@ -1010,12 +1223,38 @@ function onAct(act: string, target: HTMLElement): void {
         void submitSend(todo)
       }
       return
+    case 'send-title-only':
+      if (todo) {
+        void submitSend(todo, { allowTitleOnly: true })
+      }
+      return
+    case 'unbind-agent':
+      if (todo && todo.agent) {
+        const before = state.todos
+        setTodos(unbindAgent(state.todos, todo.id))
+        state.row = null
+        render(['list'])
+        showToast('neutral', '已解除 Agent 绑定', before)
+      }
+      return
+    case 'agent-jump':
+      if (todo) {
+        void jumpToAgent(todo)
+      }
+      return
 
     case 'box': {
-      // A task box inside a to-do: tick it in the text itself.
+      // A task box inside a to-do body: tick it and keep combined `text` in sync.
       const index = Number(target.dataset.box)
       if (todo && Number.isInteger(index)) {
-        setTodos(patchTodo(state.todos, todo.id, { text: toggleTaskBox(todo.text, index) }))
+        const heading = headingOf(todo)
+        const currentBody = bodyOf(todo)
+        if (currentBody) {
+          const nextBody = toggleTaskBox(currentBody, index)
+          setTodos(patchTodo(state.todos, todo.id, { title: heading, body: nextBody, text: composeTodoText(heading, nextBody) }))
+        } else {
+          setTodos(patchTodo(state.todos, todo.id, { text: toggleTaskBox(todo.text, index) }))
+        }
         render(['list'])
       }
       return
@@ -1040,9 +1279,9 @@ function onAct(act: string, target: HTMLElement): void {
 document.addEventListener('click', (event) => {
   const target = event.target as HTMLElement
   const control = target.closest<HTMLElement>('[data-act]')
-  // A click anywhere else closes what floats: the filter, the sort list, a row's menu.
-  if (!target.closest('.popover') && !control?.matches('[data-act$="-toggle"], [data-act="menu"]')) {
-    const hadMenu = state.row?.kind === 'menu'
+  // A click anywhere else closes what floats: the filter, the sort list, a row's menu or status popover.
+  if (!target.closest('.popover') && !control?.matches('[data-act$="-toggle"], [data-act="menu"], [data-act="status-menu"]')) {
+    const hadMenu = state.row?.kind === 'menu' || state.row?.kind === 'status'
     if (state.popover !== null || hadMenu) {
       state.popover = null
       if (hadMenu) {
@@ -1081,7 +1320,7 @@ document.addEventListener('dblclick', (event) => {
     state.popover = null
     state.row = { kind: 'edit', id: todo.id, form: formOf(todo) }
     render(['header', 'summary', 'list'])
-    focusField('text', 'edit')
+    focusField('todoTitle', 'edit')
   }
 })
 
@@ -1111,6 +1350,13 @@ function onInput(field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectEleme
       updateMenu(field)
       return
     }
+    case 'todoTitle':
+      changeForm(scope, { title: field.value })
+      syncFormSubmit(scope, field.closest('.form'))
+      return
+    case 'status':
+      changeForm(scope, { status: field.value as TodoStatus })
+      return render(scope === 'add' ? ['composer'] : ['list'])
     case 'title':
       return fitTitle(field as HTMLInputElement)
     case 'customProject':
@@ -1142,6 +1388,25 @@ function onInput(field: HTMLInputElement | HTMLTextAreaElement | HTMLSelectEleme
       if (state.row?.kind === 'send') {
         state.row = { ...state.row, send: { ...state.row.send, workspace: field.value } }
         render(['list'])
+      }
+      return
+    case 'send-body':
+      if (state.row?.kind === 'send' && field instanceof HTMLTextAreaElement) {
+        const hadDraft = Boolean((state.row.send.bodyDraft ?? '').trim())
+        state.row = { ...state.row, send: { ...state.row.send, bodyDraft: field.value } }
+        grow(field)
+        const hasDraft = Boolean(field.value.trim())
+        // Only redraw buttons when transitioning between empty and non-empty to keep cursor smooth.
+        if (hadDraft !== hasDraft) {
+          const caret = field.selectionStart ?? field.value.length
+          render(['list'])
+          const next = document.querySelector<HTMLTextAreaElement>('[data-input="send-body"]')
+          if (next) {
+            next.focus()
+            next.setSelectionRange(caret, caret)
+            grow(next)
+          }
+        }
       }
       return
   }
@@ -1200,9 +1465,9 @@ document.addEventListener('keydown', (event) => {
     return setSearching(false)
   }
   if (event.key === 'Escape') {
-    if (state.popover !== null || state.row?.kind === 'menu') {
+    if (state.popover !== null || state.row?.kind === 'menu' || state.row?.kind === 'status') {
       state.popover = null
-      if (state.row?.kind === 'menu') {
+      if (state.row?.kind === 'menu' || state.row?.kind === 'status') {
         state.row = null
       }
       render(['header', 'summary', 'list'])
@@ -1215,12 +1480,20 @@ document.addEventListener('keydown', (event) => {
     return
   }
   if (!(target instanceof HTMLTextAreaElement) || target.dataset.input !== 'text') {
-    if (
-      event.key === 'Enter' &&
-      target instanceof HTMLInputElement &&
-      (target.dataset.input === 'customProject' || target.dataset.input === 'tags')
-    ) {
-      submitForm(target.dataset.scope ?? '')
+    if (event.key === 'Enter' && !event.isComposing && target instanceof HTMLInputElement) {
+      const inputScope = target.dataset.scope ?? ''
+      if (target.dataset.input === 'todoTitle') {
+        event.preventDefault()
+        if (event.metaKey || event.ctrlKey) {
+          submitForm(inputScope)
+        } else {
+          focusField('text', inputScope)
+        }
+        return
+      }
+      if (target.dataset.input === 'customProject' || target.dataset.input === 'tags') {
+        submitForm(inputScope)
+      }
     }
     return
   }
@@ -1289,6 +1562,17 @@ async function start(): Promise<void> {
     .catch(() => undefined)
 
   void loadProjects()
+  orca.plugin.on('feishu.status', (status) => {
+    state.feishu = status
+    render(['header'])
+  })
+  void orca.plugin
+    .request('feishu.status')
+    .then((status) => {
+      state.feishu = status
+      render(['header'])
+    })
+    .catch(() => undefined)
   orca.on('workspace.created', () => void loadProjects())
   orca.on('workspace.removed', () => void loadProjects())
   // Ages ("5m ago") move on while the panel stays open; nothing is redrawn mid-edit.

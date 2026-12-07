@@ -1,12 +1,13 @@
-// Agents already running in a terminal, on this Orca and on every paired Orca server. The
-// plugin host API lists only those of the focused workspace, so they are read through the CLI,
-// which also covers every workspace here and this Orca's SSH hosts.
+// Agents already running in a native chat or terminal, on this Orca and on every paired Orca
+// server. The plugin host API lists only those of the focused workspace, so they are read through
+// the CLI, which also covers every workspace here and this Orca's SSH hosts.
 import { AGENT_STATES, type AgentState } from '../core/types.ts'
 import type { AgentOption } from '../protocol.ts'
 import type { OrcaCli } from './cli.ts'
 import { listEnvironments } from './remote.ts'
 
 const LIMIT = 200
+export const CHAT_SESSION_PREFIX = 'orca_session_id:'
 
 type Environment = { id: string; name: string }
 
@@ -14,33 +15,91 @@ function text(value: unknown): string | null {
   return typeof value === 'string' && value ? value : null
 }
 
-/** The terminals of one runtime that run an agent and can be typed into. */
-/** The agents Orca reports per pane (`worktree ps`), by `<tab id>:<pane id>`. */
-function agentsByPane(ps: unknown): Map<string, { kind: string | null; name: string | null }> {
-  const byPane = new Map<string, { kind: string | null; name: string | null }>()
+export function isChatSession(id: string): boolean {
+  return id.startsWith(CHAT_SESSION_PREFIX)
+}
+
+function normalizeState(value: unknown): AgentState | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+  if (value === 'permission') {
+    return 'blocked'
+  }
+  return (AGENT_STATES as readonly string[]).includes(value) ? (value as AgentState) : undefined
+}
+
+/** The agents Orca reports per pane (`worktree ps`), by `<tab id>:<pane id>`, plus workspace display names. */
+function agentsByPane(ps: unknown): {
+  byPane: Map<string, { kind: string | null; name: string | null; workspaceName: string | null }>
+  workspaceNames: Map<string, string>
+} {
+  const byPane = new Map<string, { kind: string | null; name: string | null; workspaceName: string | null }>()
+  const workspaceNames = new Map<string, string>()
   for (const worktree of ((ps as { worktrees?: unknown } | null)?.worktrees as unknown[] | undefined) ?? []) {
-    for (const agent of ((worktree as { agents?: unknown } | null)?.agents as unknown[] | undefined) ?? []) {
+    const wt = (worktree ?? {}) as Record<string, unknown>
+    const wsId = text(wt.worktreeId) ?? text(wt.id)
+    const wsName = text(wt.displayName) ?? text(wt.name)
+    if (wsId && wsName) {
+      workspaceNames.set(wsId, wsName)
+    }
+    for (const agent of (wt.agents as unknown[] | undefined) ?? []) {
       const { paneKey, agentType, conversationName } = (agent ?? {}) as Record<string, unknown>
       if (typeof paneKey === 'string') {
-        byPane.set(paneKey, { kind: text(agentType), name: text(conversationName) })
+        byPane.set(paneKey, { kind: text(agentType), name: text(conversationName), workspaceName: wsName })
       }
     }
   }
-  return byPane
+  return { byPane, workspaceNames }
+}
+
+/** Native chat sessions reported by `orca agent list`. */
+function chatAgentsFrom(listed: unknown, environment?: Environment): AgentOption[] {
+  const raw = (listed as { agents?: unknown } | null)?.agents
+  const chats: AgentOption[] = []
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const { orcaSessionId, kind, agent, state, worktreeId, workspace, title, conversationName, updatedAt } =
+      item as Record<string, unknown>
+    const sessionId = text(orcaSessionId)
+    if (!sessionId || kind !== 'chat') {
+      continue
+    }
+    const agentKind = text(agent) ?? 'agent'
+    const workspaceName = text(workspace)
+    const normalized = normalizeState(state)
+    chats.push({
+      terminalId: `${CHAT_SESSION_PREFIX}${sessionId}`,
+      kind: 'chat',
+      title: text(title) ?? text(conversationName) ?? agentKind,
+      agent: agentKind,
+      workspaceId: text(worktreeId),
+      ...(workspaceName ? { workspaceName } : {}),
+      ...(normalized ? { state: normalized } : {}),
+      ...(typeof updatedAt === 'number' ? { updatedAt } : {}),
+      ...(environment ? { environment } : {})
+    })
+  }
+  // Most recently active chats first.
+  chats.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+  return chats
 }
 
 async function listRuntimeAgents(cli: OrcaCli, environment?: Environment): Promise<AgentOption[]> {
   const flag = environment ? [`--environment=${environment.id}`] : []
-  // The terminal list names an agent only while Orca recognises its program on screen; an agent
-  // that has finished a turn and sits idle reads as a plain terminal there. The per-pane report
-  // still knows it, so a terminal is an agent's when either says so.
-  const [listed, ps] = await Promise.all([
+  // Native chat agents come from `agent list`; terminal-based agents come from `terminal list`
+  // joined with `worktree ps` so idle terminals are still recognized.
+  const [chatListed, listed, ps] = await Promise.all([
+    cli(['agent', 'list', ...flag]).catch(() => null),
     cli(['terminal', 'list', `--limit=${LIMIT}`, ...flag]),
     cli(['worktree', 'ps', ...flag]).catch(() => null)
   ])
-  const byPane = agentsByPane(ps)
+  const chats = chatAgentsFrom(chatListed, environment)
+  const { byPane, workspaceNames } = agentsByPane(ps)
   const terminals = (listed as { terminals?: unknown } | null)?.terminals
-  const agents: AgentOption[] = []
+  const terminalAgents: AgentOption[] = []
   for (const terminal of Array.isArray(terminals) ? terminals : []) {
     if (!terminal || typeof terminal !== 'object') {
       continue
@@ -54,15 +113,19 @@ async function listRuntimeAgents(cli: OrcaCli, environment?: Environment): Promi
     if (!terminalId || !agent || connected === false || writable === false || orphaned === true) {
       continue
     }
-    agents.push({
+    const wsId = text(worktreeId)
+    const workspaceName = pane?.workspaceName ?? (wsId ? workspaceNames.get(wsId) ?? null : null)
+    terminalAgents.push({
       terminalId,
+      kind: 'terminal',
       title: text(title) ?? pane?.name ?? agent,
       agent,
-      workspaceId: text(worktreeId),
+      workspaceId: wsId,
+      ...(workspaceName ? { workspaceName } : {}),
       ...(environment ? { environment } : {})
     })
   }
-  return agents
+  return [...chats, ...terminalAgents]
 }
 
 /** Every running agent. A paired server that cannot be reached is skipped and reported to `log`. */
@@ -87,12 +150,20 @@ export async function listAgents(
   return lists.flat()
 }
 
-/** Submits `prompt` to a running agent, as `orca terminal send --enter` does: pasted, then Enter. */
+/** Submits `prompt` to a running native chat or terminal agent. */
 export async function sendToAgent(
   cli: OrcaCli,
   target: { terminalId: string; environmentId?: string },
   prompt: string
 ): Promise<void> {
+  if (isChatSession(target.terminalId)) {
+    const args = ['agent', 'send', `--id=${target.terminalId}`, `--text=${prompt}`]
+    if (target.environmentId) {
+      args.push(`--environment=${target.environmentId}`)
+    }
+    await cli(args)
+    return
+  }
   const args = ['terminal', 'send', `--terminal=${target.terminalId}`]
   if (target.environmentId) {
     args.push(`--environment=${target.environmentId}`)
@@ -102,26 +173,38 @@ export async function sendToAgent(
 }
 
 /**
- * What the agents of one runtime are doing, by terminal. Orca reports an agent's state by pane
- * (`worktree ps`) and names terminals by handle (`terminal list`); the two meet on the tab and
- * pane ids. A terminal with no reported state is not in the answer.
+ * What the agents of one runtime are doing, by terminal handle or chat session id.
  */
 async function runtimeAgentStates(cli: OrcaCli, environmentId?: string): Promise<Map<string, AgentState>> {
   const flag = environmentId ? [`--environment=${environmentId}`] : []
-  const [ps, terminals] = await Promise.all([
+  const [chatListed, ps, terminals] = await Promise.all([
+    cli(['agent', 'list', ...flag]).catch(() => null),
     cli(['worktree', 'ps', ...flag]),
     cli(['terminal', 'list', `--limit=${LIMIT}`, ...flag])
   ])
+  const states = new Map<string, AgentState>()
+  const rawChats = (chatListed as { agents?: unknown } | null)?.agents
+  for (const item of Array.isArray(rawChats) ? rawChats : []) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const { orcaSessionId, kind, state } = item as Record<string, unknown>
+    const sessionId = text(orcaSessionId)
+    const mapped = normalizeState(state)
+    if (sessionId && kind === 'chat' && mapped) {
+      states.set(`${environmentId ?? ''}|${CHAT_SESSION_PREFIX}${sessionId}`, mapped)
+    }
+  }
   const byPane = new Map<string, AgentState>()
   for (const worktree of ((ps as { worktrees?: unknown } | null)?.worktrees as unknown[] | undefined) ?? []) {
     for (const agent of ((worktree as { agents?: unknown } | null)?.agents as unknown[] | undefined) ?? []) {
       const { paneKey, state } = (agent ?? {}) as Record<string, unknown>
-      if (typeof paneKey === 'string' && (AGENT_STATES as readonly string[]).includes(state as string)) {
-        byPane.set(paneKey, state as AgentState)
+      const mapped = normalizeState(state)
+      if (typeof paneKey === 'string' && mapped) {
+        byPane.set(paneKey, mapped)
       }
     }
   }
-  const states = new Map<string, AgentState>()
   for (const terminal of ((terminals as { terminals?: unknown } | null)?.terminals as unknown[] | undefined) ?? []) {
     const { handle, tabId, leafId, agentIdentity } = (terminal ?? {}) as Record<string, unknown>
     if (typeof handle !== 'string') {
@@ -160,6 +243,23 @@ export async function agentStates(
     })
   )
   return { states, reachable }
+}
+
+/** Finds a chat session id (`orca_session_id:...`) in a CLI launch response. */
+export function sessionIn(answer: unknown): string | undefined {
+  if (!answer || typeof answer !== 'object') {
+    return undefined
+  }
+  for (const [key, value] of Object.entries(answer as Record<string, unknown>)) {
+    if (key === 'orcaSessionId' && typeof value === 'string' && value) {
+      return value.startsWith(CHAT_SESSION_PREFIX) ? value : `${CHAT_SESSION_PREFIX}${value}`
+    }
+    const nested = sessionIn(value)
+    if (nested) {
+      return nested
+    }
+  }
+  return undefined
 }
 
 /** The terminal a CLI answer names, wherever in the answer it sits: a handle starts with `term_`. */

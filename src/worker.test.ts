@@ -57,7 +57,7 @@ const cli: OrcaCli = async (args) => {
 /** A stand-in for the inbox file on disk. */
 function fakeInbox(text = ''): InboxFile & { text: string } {
   return {
-    path: '/home/me/.simple-todo/inbox.md',
+    path: '/home/me/.devtodo/inbox.md',
     text,
     async take() {
       const taken = this.text
@@ -91,18 +91,24 @@ async function settle(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, 0))
 }
 
-test('groupProjects groups workspaces by the project Orca names', () => {
+test('groupProjects exposes each workspace as its own selectable project', () => {
   assert.deepEqual(
     groupProjects(workspaces as Parameters<typeof groupProjects>[0]),
     [
+      { name: 'fix-login', workspaces: [{ id: 'w2', kind: 'worktree', name: 'fix-login', branch: 'fix-login' }] },
       { name: 'notes', workspaces: [{ id: 'f1', kind: 'folder', name: 'notes', branch: null }] },
-      {
-        name: 'web',
-        workspaces: [
-          { id: 'w2', kind: 'worktree', name: 'fix-login', branch: 'fix-login' },
-          { id: 'w1', kind: 'worktree', name: 'web', branch: 'main' }
-        ]
-      }
+      { name: 'web', workspaces: [{ id: 'w1', kind: 'worktree', name: 'web', branch: 'main' }] }
+    ]
+  )
+  // Duplicate workspace names across different repos include the repo name to disambiguate.
+  assert.deepEqual(
+    groupProjects([
+      { id: 'a', kind: 'worktree', name: 'main', project: 'alpha', branch: 'main' },
+      { id: 'b', kind: 'worktree', name: 'main', project: 'beta', branch: 'main' }
+    ]),
+    [
+      { name: 'main (alpha)', workspaces: [{ id: 'a', kind: 'worktree', name: 'main', branch: 'main' }] },
+      { name: 'main (beta)', workspaces: [{ id: 'b', kind: 'worktree', name: 'main', branch: 'main' }] }
     ]
   )
 })
@@ -127,7 +133,13 @@ test('shows open tasks in the status bar and follows the stored list', async () 
   )
   await panel.press({ text: 'Clear' })
   await settle()
-  assert.deepEqual(lastBar(host), { id: 'open', visible: false })
+  assert.deepEqual(lastBar(host), {
+    id: 'open',
+    visible: true,
+    text: 'To-dos',
+    tone: 'neutral',
+    tooltip: 'Open DevTodo'
+  })
   assert.deepEqual(worker.refusals, [])
   await panel.unmount()
   await worker.deactivate()
@@ -135,7 +147,7 @@ test('shows open tasks in the status bar and follows the stored list', async () 
 
 test('the command summarises open tasks', async () => {
   const worker = await mountWorker(main, { host: mockHost({ storage: { todos } }) })
-  assert.equal(await worker.command('simple-todo.summary'), '- [Urgent] Write docs')
+  assert.equal(await worker.command('devtodo.summary'), '- [Urgent] Write docs')
   await worker.deactivate()
 })
 
@@ -146,22 +158,20 @@ test('lists local and paired-server projects together', async () => {
   assert.ok(listed.ok)
   const server = { id: 'env-1', name: 'build-box' }
   assert.deepEqual(listed.projects, [
+    { name: 'fix-login', workspaces: [{ id: 'w2', kind: 'worktree', name: 'fix-login', branch: 'fix-login' }] },
     {
-      name: 'infra',
-      workspaces: [
-        { id: 'r2::/srv/infra', kind: 'worktree', name: 'main', branch: 'main', environment: server },
-        { id: 'r2::/srv/infra-x', kind: 'worktree', name: 'x', branch: 'x', environment: server }
-      ]
+      name: 'hotfix',
+      workspaces: [{ id: 'r1::/srv/web-hotfix', kind: 'worktree', name: 'hotfix', branch: 'hotfix', environment: server }]
+    },
+    {
+      name: 'main',
+      workspaces: [{ id: 'r2::/srv/infra', kind: 'worktree', name: 'main', branch: 'main', environment: server }]
     },
     { name: 'notes', workspaces: [{ id: 'f1', kind: 'folder', name: 'notes', branch: null }] },
+    { name: 'web', workspaces: [{ id: 'w1', kind: 'worktree', name: 'web', branch: 'main' }] },
     {
-      // The same project here and on the server is one project.
-      name: 'web',
-      workspaces: [
-        { id: 'w2', kind: 'worktree', name: 'fix-login', branch: 'fix-login' },
-        { id: 'w1', kind: 'worktree', name: 'web', branch: 'main' },
-        { id: 'r1::/srv/web-hotfix', kind: 'worktree', name: 'hotfix', branch: 'hotfix', environment: server }
-      ]
+      name: 'x',
+      workspaces: [{ id: 'r2::/srv/infra-x', kind: 'worktree', name: 'x', branch: 'x', environment: server }]
     }
   ])
   assert.deepEqual(worker.refusals, [])
@@ -179,7 +189,7 @@ test('still lists local projects when a paired server cannot be reached', async 
   const worker = await mountWorker(createWorker(failing, quiet), { host })
   const listed = await worker.request('projects.list')
   assert.ok(listed.ok)
-  assert.deepEqual(listed.projects.map((p) => p.name), ['notes', 'web'])
+  assert.deepEqual(listed.projects.map((p) => p.name), ['fix-login', 'notes', 'web'])
   assert.ok(worker.logs.some((line) => line.includes('build-box') && line.includes('tunnel is down')))
   await worker.deactivate()
 })
@@ -236,11 +246,12 @@ test('lists agents running in a terminal, here and on a paired server', async ()
   assert.deepEqual(await worker.request('agents.list'), {
     ok: true,
     agents: [
-      { terminalId: 'term_l1', title: 'Fix login', agent: 'codex', workspaceId: 'w2' },
+      { terminalId: 'term_l1', kind: 'terminal', title: 'Fix login', agent: 'codex', workspaceId: 'w2' },
       // No title yet: named after the agent. No workspace: still listed.
-      { terminalId: 'term_l2', title: 'claude', agent: 'claude', workspaceId: null },
+      { terminalId: 'term_l2', kind: 'terminal', title: 'claude', agent: 'claude', workspaceId: null },
       {
         terminalId: 'term_r1',
+        kind: 'terminal',
         title: 'Rotate keys',
         agent: 'claude',
         workspaceId: 'r2::/srv/infra',
@@ -248,6 +259,90 @@ test('lists agents running in a terminal, here and on a paired server', async ()
       }
     ]
   })
+  await worker.deactivate()
+})
+
+test('lists, messages, launches and tracks native chat agents', async () => {
+  const calls: string[][] = []
+  const chatCli: OrcaCli = async (args) => {
+    calls.push([...args])
+    if (args[0] === 'environment') return { environments: [] }
+    if (args[0] === 'agent' && args[1] === 'list') {
+      return {
+        agents: [
+          {
+            orcaSessionId: 'sess-older',
+            kind: 'chat',
+            agent: 'codex',
+            state: 'done',
+            worktreeId: 'w2',
+            workspace: 'fix-login',
+            title: 'Older chat',
+            updatedAt: 100
+          },
+          {
+            orcaSessionId: 'sess-new',
+            kind: 'chat',
+            agent: 'antigravity',
+            state: 'working',
+            worktreeId: 'w2',
+            workspace: 'fix-login',
+            title: 'BOE测试',
+            updatedAt: 200
+          }
+        ]
+      }
+    }
+    if (args[0] === 'agent' && args[1] === 'launch') {
+      return { outcome: { kind: 'chat', orcaSessionId: 'sess-launched' } }
+    }
+    if (args[0] === 'terminal' && args[1] === 'list') return { terminals: [] }
+    if (args[0] === 'worktree' && args[1] === 'ps') return { worktrees: [] }
+    return {}
+  }
+  const worker = await mountWorker(createWorker(chatCli, quiet), { host: mockHost() })
+  const listed = await worker.request('agents.list')
+  assert.ok(listed.ok)
+  assert.deepEqual(listed.agents, [
+    {
+      terminalId: 'orca_session_id:sess-new',
+      kind: 'chat',
+      title: 'BOE测试',
+      agent: 'antigravity',
+      workspaceId: 'w2',
+      workspaceName: 'fix-login',
+      state: 'working',
+      updatedAt: 200
+    },
+    {
+      terminalId: 'orca_session_id:sess-older',
+      kind: 'chat',
+      title: 'Older chat',
+      agent: 'codex',
+      workspaceId: 'w2',
+      workspaceName: 'fix-login',
+      state: 'done',
+      updatedAt: 100
+    }
+  ])
+
+  assert.deepEqual(
+    await worker.request('agent.send', { terminalId: 'orca_session_id:sess-new', prompt: 'Check logs' }),
+    { ok: true }
+  )
+  assert.deepEqual(calls.at(-1), ['agent', 'send', '--id=orca_session_id:sess-new', '--text=Check logs'])
+
+  assert.deepEqual(
+    await worker.request('agent.launch', { workspaceId: 'folder:bot-1', agent: 'antigravity', prompt: 'Hello' }),
+    { ok: true, terminalId: 'orca_session_id:sess-launched' }
+  )
+  assert.deepEqual(calls.at(-1), [
+    'agent',
+    'launch',
+    '--worktree=folder:bot-1',
+    '--agent=antigravity',
+    '--prompt=Hello'
+  ])
   await worker.deactivate()
 })
 
@@ -281,17 +376,20 @@ test('sends a task to a running agent, here or on a paired server', async () => 
   await worker.deactivate()
 })
 
-test('starts a local agent through the host', async () => {
-  cliCalls = []
-  const host = mockHost({ results: { 'agent.launch': { terminalId: 't9' } } })
-  const worker = await mountWorker(main, { host })
-  // The terminal comes back, so the to-do can follow its agent.
+test('starts a local agent through the CLI', async () => {
+  const localCalls: string[][] = []
+  const launching: OrcaCli = async (args) => {
+    localCalls.push([...args])
+    return args[0] === 'agent' && args[1] === 'launch' ? { terminal: { handle: 'term_t9' } } : cli(args)
+  }
+  const host = mockHost()
+  const worker = await mountWorker(createWorker(launching, quiet), { host })
+  // The terminal or chat session comes back, so the to-do can follow its agent.
   assert.deepEqual(
     await worker.request('agent.launch', { workspaceId: 'w1', agent: 'codex', prompt: 'Do it' }),
-    { ok: true, terminalId: 't9' }
+    { ok: true, terminalId: 'term_t9' }
   )
-  assert.deepEqual(host.callsOf('agent.launch')[0], { workspaceId: 'w1', agent: 'codex', prompt: 'Do it' })
-  assert.deepEqual(cliCalls, [])
+  assert.deepEqual(localCalls, [['agent', 'launch', '--worktree=id:w1', '--agent=codex', '--prompt=Do it']])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -320,14 +418,19 @@ test('reports a failed action as a message', async () => {
 test('puts the prefix from the settings before a to-do sent to an agent', async () => {
   cliCalls = []
   const host = mockHost({
-    settings: { promptPrefix: 'Work on this:' },
-    results: { 'agent.launch': { terminalId: 't9' } }
+    settings: { promptPrefix: 'Work on this:' }
   })
   const worker = await mountWorker(main, { host })
   await worker.request('agent.send', { terminalId: 'term_l1', prompt: 'Fix it' })
   assert.deepEqual(cliCalls.at(-1), ['terminal', 'send', '--terminal=term_l1', '--text=Work on this:\n\nFix it', '--enter'])
   await worker.request('agent.launch', { workspaceId: 'w1', agent: 'claude', prompt: 'Fix it' })
-  assert.equal((host.callsOf('agent.launch')[0] as { prompt: string }).prompt, 'Work on this:\n\nFix it')
+  assert.deepEqual(cliCalls.at(-1), [
+    'agent',
+    'launch',
+    '--worktree=id:w1',
+    '--agent=claude',
+    '--prompt=Work on this:\n\nFix it'
+  ])
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
@@ -349,15 +452,15 @@ test('the quick-add command opens the panel and tells it to show the form', asyn
   const listing: OrcaCli = async (args) => {
     cliCalls.push([...args])
     return args[1] === 'list'
-      ? { plugins: [{ pluginKey: 'someone.simple-todo' }, { pluginKey: 'local.simple-todo', isDev: true }, { pluginKey: 'x.other' }] }
+      ? { plugins: [{ pluginKey: 'someone.devtodo' }, { pluginKey: 'local.devtodo', isDev: true }, { pluginKey: 'x.other' }] }
       : {}
   }
   const worker = await mountWorker(createWorker(listing, quiet), { host: mockHost() })
   assert.deepEqual(await worker.request('compose.take'), { pending: false })
-  assert.equal(await worker.command('simple-todo.quickAdd'), '')
+  assert.equal(await worker.command('devtodo.quickAdd'), '')
   assert.deepEqual(worker.posts, [{ event: 'compose', payload: {} }])
   // The development copy is the one running.
-  assert.deepEqual(cliCalls.at(-1), ['plugin', 'open', 'local.simple-todo', '--panel=simple-todo'])
+  assert.deepEqual(cliCalls.at(-1), ['plugin', 'open', 'local.devtodo', '--panel=devtodo'])
   // A panel that was not open yet learns of it as it loads, once.
   assert.deepEqual(await worker.request('compose.take'), { pending: true })
   assert.deepEqual(await worker.request('compose.take'), { pending: false })
@@ -369,7 +472,7 @@ test('takes to-dos from the inbox file into the list being shown, and empties it
   const host = mockHost({ storage: { todos, prefs: { list: 'work', lists: [{ id: 'work', title: 'Work' }] } } })
   const handle = createWorker(cli, { inbox, timers: false })
   const worker = await mountWorker(handle, { host })
-  assert.deepEqual(await worker.request('inbox.path'), { path: '/home/me/.simple-todo/inbox.md' })
+  assert.deepEqual(await worker.request('inbox.path'), { path: '/home/me/.devtodo/inbox.md' })
   await handle.look()
   const stored = host.data().storage.todos as unknown as { text: string; list?: string; origin?: string; priority?: string; tags?: string[] }[]
   assert.equal(stored.length, 4)
@@ -389,8 +492,8 @@ test('takes to-dos from the inbox file into the list being shown, and empties it
 })
 
 test('keeps the agent skill installed while the setting is on, and removes it when turned off', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'simple-todo-'))
-  const file = join(home, '.agents', 'skills', 'simple-todo', 'SKILL.md')
+  const home = await mkdtemp(join(tmpdir(), 'devtodo-'))
+  const file = join(home, '.agents', 'skills', 'devtodo', 'SKILL.md')
   let agentSkill = true
   const host = mockHost({ storage: { todos }, results: { 'settings.get': () => ({ settings: { agentSkill } }) } })
   const handle = createWorker(cli, { inbox: fakeInbox(), timers: false, skillHome: home })
@@ -496,4 +599,127 @@ test('lists an idle agent that the terminal list no longer names', async () => {
     ['term_idle', 'claude']
   ])
   await worker.deactivate()
+})
+
+test('focuses a terminal agent or opens the workspace for a native chat agent', async () => {
+  const host = mockHost({
+    results: {
+      'terminal.focus': { focused: true },
+      'workspace.list': { workspaces, truncated: false },
+      'workspace.open': { opened: true }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+
+  // Local terminal agent focuses its pane directly.
+  assert.deepEqual(await worker.request('agent.focus', { terminalId: 'term_l1' }), {
+    ok: true,
+    how: 'focused'
+  })
+  assert.deepEqual(host.callsOf('terminal.focus')[0], { terminalId: 'term_l1' })
+
+  // Native chat agent resolves `<repoId>::<path>` against local workspace paths and opens the workspace.
+  assert.deepEqual(
+    await worker.request('agent.focus', {
+      terminalId: 'orca_session_id:sess-1',
+      workspaceId: 'repo1::/w/web-fix',
+      workspaceName: 'fix-login'
+    }),
+    { ok: true, how: 'workspace', workspaceName: 'fix-login' }
+  )
+  assert.deepEqual(host.callsOf('workspace.open')[0], { workspaceId: 'w2' })
+  await worker.deactivate()
+})
+
+test('syncs open Feishu tasks into 飞书任务, respects dismissed guids, and writes back done/reopen', async () => {
+  const larkCalls: string[][] = []
+  let remoteDone = false
+  const lark = async (args: readonly string[]) => {
+    larkCalls.push([...args])
+    if (args[0] === 'auth' && args[1] === 'status') {
+      return {
+        identities: {
+          user: { available: true, tokenStatus: 'valid', userName: 'Me', scope: 'task:task:read task:task:write' }
+        }
+      }
+    }
+    if (args[0] === 'task' && args[1] === 'tasks' && args[2] === 'list') {
+      return {
+        ok: true,
+        data: {
+          items: remoteDone
+            ? []
+            : [
+                {
+                  guid: 'f-1',
+                  summary: 'Feishu task one',
+                  description: 'From chat',
+                  status: 'todo',
+                  completed_at: '0',
+                  updated_at: '1796100000000',
+                  url: 'https://applink.larkoffice.com/client/todo/detail?guid=f-1'
+                },
+                {
+                  guid: 'f-2',
+                  summary: 'Feishu task two',
+                  description: '',
+                  status: 'todo',
+                  completed_at: '0',
+                  updated_at: '1796100000000'
+                }
+              ]
+        }
+      }
+    }
+    if (args[0] === 'task' && args[1] === '+complete') {
+      remoteDone = true
+      return { ok: true, data: { task: { updated_at: '1796200000000' } } }
+    }
+    if (args[0] === 'task' && args[1] === '+reopen') {
+      remoteDone = false
+      return { ok: true, data: { task: { updated_at: '1796300000000' } } }
+    }
+    return { ok: true, data: {} }
+  }
+
+  const host = mockHost({ storage: { todos: [] } })
+  const handle = createWorker(cli, { ...quiet, lark })
+  const worker = await mountWorker(handle, { host })
+
+  const synced = await worker.request('feishu.sync')
+  assert.ok(synced.ok)
+  assert.equal(synced.added, 2)
+  assert.equal(synced.status.available, true)
+
+  const stored = host.data().storage.todos as unknown as {
+    project?: string
+    feishu?: { guid: string; updatedAt?: number }
+  }[]
+  assert.equal(stored.length, 2)
+  assert.equal(stored[0].project, '飞书任务')
+  assert.equal(stored[0].feishu?.guid, 'f-1')
+
+  // Completing a Feishu task writes back via +complete and updates updatedAt.
+  const completed = await worker.request('feishu.setDone', { guid: 'f-1', done: true })
+  assert.deepEqual(completed, { ok: true, updatedAt: 1796200000000 })
+  assert.ok(larkCalls.some((c) => c[0] === 'task' && c[1] === '+complete' && c.includes('f-1')))
+
+  // Dismissing f-2 records its guid so future syncs do not re-add it after local deletion.
+  assert.deepEqual(await worker.request('feishu.dismiss', { guids: ['f-2'] }), { ok: true })
+  assert.deepEqual(host.data().storage.feishuDismissed, ['f-2'])
+  await worker.deactivate()
+
+  remoteDone = false
+  const hostAfterDelete = mockHost({
+    storage: {
+      todos: stored.filter((t) => t.feishu?.guid !== 'f-2') as never,
+      feishuDismissed: ['f-2']
+    }
+  })
+  const worker2 = await mountWorker(createWorker(cli, { ...quiet, lark }), { host: hostAfterDelete })
+  const again = await worker2.request('feishu.sync')
+  assert.ok(again.ok)
+  assert.equal(again.added, 0)
+  assert.equal((hostAfterDelete.data().storage.todos as unknown[]).length, 1)
+  await worker2.deactivate()
 })

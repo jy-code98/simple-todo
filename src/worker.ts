@@ -7,9 +7,9 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { dayOf, parseTodos, statusBarOf, summaryOf } from './core/todos.ts'
 import { homedir } from 'node:os'
 import { skillText } from './core/skill.ts'
-import { DEFAULT_LIST, PREFS_KEY, TODOS_KEY, type Todo } from './core/types.ts'
-import type { OrcaProject, Outcome } from './protocol.ts'
-import { agentStates, listAgents, sendToAgent, terminalIn } from './worker/agents.ts'
+import { DEFAULT_LIST, FEISHU_DISMISSED_KEY, PREFS_KEY, TODOS_KEY, type Todo } from './core/types.ts'
+import type { FeishuSyncStatus, OrcaProject, Outcome } from './protocol.ts'
+import { agentStates, isChatSession, listAgents, sendToAgent, sessionIn, terminalIn } from './worker/agents.ts'
 import {
   applyAgentStates,
   autoArchive,
@@ -22,21 +22,34 @@ import {
   type Settings
 } from './worker/chores.ts'
 import { runOrcaCli, type OrcaCli } from './worker/cli.ts'
+import {
+  checkFeishuAuth,
+  fetchFeishuTask,
+  fetchOpenFeishuTasks,
+  mergeFeishuTasks,
+  missingOpenFeishuGuids,
+  parseDismissedGuids,
+  runLarkCli,
+  setFeishuTaskDone,
+  type LarkCli,
+  type RemoteFeishuTask
+} from './worker/feishu.ts'
 import { inboxFile, type InboxFile } from './worker/files.ts'
 import { listRemoteProjects, mergeProjects } from './worker/remote.ts'
 import { syncSkill } from './worker/skill.ts'
 
 const STATUS_BAR_ITEM = 'open'
-const PANEL_ID = 'simple-todo'
+const PANEL_ID = 'devtodo'
 const REMINDED_KEY = 'reminded'
 /** The text of the agent skill the worker installed, while that copy is still its own. */
 const SKILL_KEY = 'skill'
 
-/** How often the worker looks: at the inbox, at the agents to-dos were sent to, and at the clock
- *  (which is also how often it checks the agent skill). */
+/** How often the worker looks: at the inbox, at the agents to-dos were sent to, at Feishu tasks,
+ *  and at the clock (which is also how often it checks the agent skill). */
 const INBOX_MS = 5_000
 const AGENTS_MS = 20_000
 const CHORES_MS = 60_000
+const FEISHU_MS = 60_000
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -59,11 +72,20 @@ type ListedWorkspace = {
   branch: string | null
 }
 
-/** Workspaces grouped into projects: Orca names the project of each; a workspace without one stands alone. */
+/** Each workspace as its own selectable project entry; duplicate workspace names include their repo name. */
 export function groupProjects(workspaces: readonly ListedWorkspace[]): OrcaProject[] {
+  const counts = new Map<string, number>()
+  for (const workspace of workspaces) {
+    const base = workspace.name || workspace.project || workspace.id
+    counts.set(base, (counts.get(base) ?? 0) + 1)
+  }
   const projects = new Map<string, OrcaProject>()
   for (const workspace of workspaces) {
-    const name = workspace.project || workspace.name
+    const base = workspace.name || workspace.project || workspace.id
+    const name =
+      (counts.get(base) ?? 0) > 1 && workspace.project && workspace.project !== base
+        ? `${base} (${workspace.project})`
+        : base
     const project = projects.get(name) ?? { name, workspaces: [] }
     project.workspaces.push({
       id: workspace.id,
@@ -81,6 +103,8 @@ export interface WorkerOptions {
   inbox?: InboxFile
   /** The home folder to keep the agent skill installed in. Without one the skill is left alone. */
   skillHome?: string
+  /** Optional `lark-cli` runner for Feishu task sync. Absent in tests unless explicitly supplied. */
+  lark?: LarkCli | null
   /** Whether to keep looking on timers. Tests turn them off and call for a look themselves. */
   timers?: boolean
 }
@@ -114,7 +138,7 @@ export function createWorker(cli: OrcaCli, options: WorkerOptions = {}): WorkerH
   }
 }
 
-const worker = createWorker(runOrcaCli, { skillHome: homedir() })
+const worker = createWorker(runOrcaCli, { skillHome: homedir(), lark: runLarkCli })
 export default worker.default
 /** Orca awaits this before it stops the worker. */
 export const deactivate = worker.deactivate
@@ -162,7 +186,7 @@ function start(
   })
   void refreshStatusBar()
 
-  orca.commands.register('simple-todo.summary', async () => summaryOf(await loadTodos()))
+  orca.commands.register('devtodo.summary', async () => summaryOf(await loadTodos()))
 
   async function settings(): Promise<Settings> {
     try {
@@ -211,20 +235,26 @@ function start(
     return pluginKey
   }
 
-  orca.commands.register('simple-todo.quickAdd', async () => {
-    composePending = true
-    // An open panel hears this at once; one that has to open first asks with `compose.take`.
-    orca.panels.post('compose', {})
+  async function openPanel(): Promise<string> {
     try {
       const key = await findPluginKey()
       if (!key) {
-        return 'Open the Simple Todo panel to add a to-do.'
+        return 'Open the DevTodo panel from the right sidebar.'
       }
       await cli(['plugin', 'open', key, `--panel=${PANEL_ID}`])
       return ''
     } catch (error) {
-      return `Could not open the Simple Todo panel: ${messageOf(error)}`
+      return `Could not open the DevTodo panel: ${messageOf(error)}`
     }
+  }
+
+  orca.commands.register('devtodo.open', () => openPanel())
+
+  orca.commands.register('devtodo.quickAdd', async () => {
+    composePending = true
+    // An open panel hears this at once; one that has to open first asks with `compose.take`.
+    orca.panels.post('compose', {})
+    return openPanel()
   })
 
   orca.panels.handle('compose.take', () => {
@@ -311,15 +341,161 @@ function start(
     }
   }
 
+  // --- Feishu task sync (optional, requires local `lark-cli`) ------------------------------
+
+  const lark = options.lark ?? null
+  let feishuStatus: FeishuSyncStatus = {
+    available: false,
+    enabled: true,
+    syncing: false,
+    ...(lark ? {} : { reason: 'not-installed' as const })
+  }
+  let feishuNotice = ''
+  let feishuQueue: Promise<unknown> = Promise.resolve()
+
+  function publishFeishuStatus(next: FeishuSyncStatus): void {
+    const before = JSON.stringify(feishuStatus)
+    feishuStatus = next
+    if (JSON.stringify(feishuStatus) !== before) {
+      orca.panels.post('feishu.status', feishuStatus)
+    }
+  }
+
+  function runFeishu<T>(task: () => Promise<T>): Promise<T> {
+    const run = feishuQueue.then(task)
+    feishuQueue = run.catch(() => undefined)
+    return run
+  }
+
+  async function pullFeishu(manual: boolean): Promise<{ added: number; updated: number; completed: number }> {
+    if (!lark) {
+      publishFeishuStatus({ available: false, enabled: false, syncing: false, reason: 'not-installed' })
+      if (manual) {
+        throw new Error('lark-cli is not available.')
+      }
+      return { added: 0, updated: 0, completed: 0 }
+    }
+
+    const { feishuSync } = await settings()
+    if (!feishuSync) {
+      publishFeishuStatus({
+        available: feishuStatus.available,
+        enabled: false,
+        syncing: false,
+        ...(feishuStatus.lastSyncAt !== undefined ? { lastSyncAt: feishuStatus.lastSyncAt } : {}),
+        reason: 'disabled'
+      })
+      if (manual) {
+        throw new Error('Feishu sync is turned off in plugin settings.')
+      }
+      return { added: 0, updated: 0, completed: 0 }
+    }
+
+    if (manual || !feishuStatus.available) {
+      const auth = await checkFeishuAuth(lark)
+      if (!auth.available) {
+        publishFeishuStatus({
+          available: false,
+          enabled: true,
+          syncing: false,
+          ...(feishuStatus.lastSyncAt !== undefined ? { lastSyncAt: feishuStatus.lastSyncAt } : {}),
+          ...(auth.detail ? { lastError: auth.detail } : {}),
+          reason: auth.reason ?? 'error'
+        })
+        const note = `${auth.reason ?? 'error'}:${auth.detail ?? ''}`
+        if (note !== feishuNotice && auth.reason !== 'not-installed') {
+          feishuNotice = note
+          orca.log(`feishu sync unavailable (${auth.reason ?? 'error'}): ${auth.detail ?? ''}`)
+        }
+        if (manual) {
+          throw new Error(auth.detail ?? 'lark-cli is not installed or not logged in.')
+        }
+        return { added: 0, updated: 0, completed: 0 }
+      }
+    }
+
+    publishFeishuStatus({
+      available: true,
+      enabled: true,
+      syncing: true,
+      ...(feishuStatus.lastSyncAt !== undefined ? { lastSyncAt: feishuStatus.lastSyncAt } : {})
+    })
+
+    try {
+      const remoteOpen = await fetchOpenFeishuTasks(lark)
+      const missing = missingOpenFeishuGuids(await loadTodos(), remoteOpen)
+      const remoteChecked = new Map<string, RemoteFeishuTask>()
+      if (missing.length > 0) {
+        const checked = await Promise.all(
+          missing.map(async (guid) => [guid, await fetchFeishuTask(lark, guid).catch(() => null)] as const)
+        )
+        for (const [guid, task] of checked) {
+          if (task) {
+            remoteChecked.set(guid, task)
+          }
+        }
+      }
+
+      let counts = { added: 0, updated: 0, completed: 0 }
+      await changeTodos(async (todos) => {
+        const dismissed = parseDismissedGuids(await orca.storage.get(FEISHU_DISMISSED_KEY))
+        const merged = mergeFeishuTasks(todos, remoteOpen, remoteChecked, dismissed, newId, Date.now())
+        if (merged.dismissed.length !== dismissed.length) {
+          await orca.storage.set(FEISHU_DISMISSED_KEY, merged.dismissed)
+        }
+        counts = { added: merged.added, updated: merged.updated, completed: merged.completed }
+        return merged.todos
+      })
+
+      feishuNotice = ''
+      publishFeishuStatus({
+        available: true,
+        enabled: true,
+        syncing: false,
+        lastSyncAt: Date.now()
+      })
+      if (counts.added + counts.updated + counts.completed > 0) {
+        orca.log(
+          `feishu sync: +${counts.added} added, ${counts.updated} updated, ${counts.completed} completed`
+        )
+      }
+      return counts
+    } catch (error) {
+      const msg = messageOf(error)
+      publishFeishuStatus({
+        available: true,
+        enabled: true,
+        syncing: false,
+        ...(feishuStatus.lastSyncAt !== undefined ? { lastSyncAt: feishuStatus.lastSyncAt } : {}),
+        lastError: msg,
+        reason: 'error'
+      })
+      throw error
+    }
+  }
+
   const guarded = (name: string, run: () => Promise<void>) => (): Promise<void> =>
     run().catch((error: unknown) => orca.log(`${name} failed: ${messageOf(error)}`))
   const lookAtInbox = guarded('inbox', takeInbox)
   const lookAtAgents = guarded('agents', followAgents)
   const lookAtClock = guarded('chores', chores)
+  const lookAtFeishu = guarded('feishu sync', async () => {
+    await runFeishu(() => pullFeishu(false))
+  })
   // One at a time: a setting flipped during a look must not write while the look removes.
   let skillRun: Promise<void> = Promise.resolve()
   const lookAtSkill = (): Promise<void> => (skillRun = skillRun.then(guarded('agent skill', keepSkill)))
-  const settingsWatch = options.skillHome === undefined ? null : orca.settings.onDidChange(() => void lookAtSkill())
+  const settingsWatch =
+    options.skillHome === undefined && !lark
+      ? null
+      : orca.settings.onDidChange(() => {
+          if (options.skillHome !== undefined) {
+            void lookAtSkill()
+          }
+          if (lark) {
+            void lookAtFeishu()
+          }
+        })
 
   const timers =
     options.timers === false
@@ -329,13 +505,71 @@ function start(
           setInterval(() => void lookAtAgents(), AGENTS_MS),
           setInterval(() => void lookAtClock(), CHORES_MS),
           // The setting is heard as it changes; this puts back a skill that was removed by hand.
-          setInterval(() => void lookAtSkill(), CHORES_MS)
+          setInterval(() => void lookAtSkill(), CHORES_MS),
+          ...(lark ? [setInterval(() => void lookAtFeishu(), FEISHU_MS)] : [])
         ]
   if (options.timers !== false) {
     void lookAtInbox()
     void lookAtClock()
     void lookAtSkill()
+    if (lark) {
+      void lookAtFeishu()
+    }
   }
+
+  orca.panels.handle('feishu.status', () => feishuStatus)
+
+  orca.panels.handle('feishu.sync', () =>
+    attempt(async () => {
+      const counts = await runFeishu(() => pullFeishu(true))
+      return { ...counts, status: feishuStatus }
+    })
+  )
+
+  orca.panels.handle('feishu.setDone', ({ guid, done }) =>
+    attempt(async (): Promise<{ updatedAt?: number }> => {
+      if (!lark) {
+        throw new Error('lark-cli is not installed.')
+      }
+      const { feishuSync } = await settings()
+      if (!feishuSync) {
+        return {}
+      }
+      return runFeishu(async () => {
+        const result = await setFeishuTaskDone(lark, guid, done)
+        const stamped = result.updatedAt ?? Date.now()
+        await changeTodos((todos) => {
+          let changed = false
+          const next = todos.map((todo) => {
+            if (todo.feishu?.guid !== guid) {
+              return todo
+            }
+            changed = true
+            return { ...todo, feishu: { ...todo.feishu, updatedAt: stamped } }
+          })
+          return changed ? next : todos
+        })
+        return result
+      })
+    })
+  )
+
+  orca.panels.handle('feishu.dismiss', ({ guids }) =>
+    attempt(async () => {
+      const clean = parseDismissedGuids(guids)
+      if (clean.length === 0) {
+        return {}
+      }
+      await runFeishu(async () => {
+        const existing = parseDismissedGuids(await orca.storage.get(FEISHU_DISMISSED_KEY))
+        const merged = parseDismissedGuids([...existing, ...clean])
+        if (merged.length !== existing.length) {
+          await orca.storage.set(FEISHU_DISMISSED_KEY, merged)
+        }
+      })
+      return {}
+    })
+  )
 
   orca.panels.handle('projects.list', () =>
     attempt(async () => {
@@ -380,21 +614,99 @@ function start(
   orca.panels.handle('agent.launch', ({ workspaceId, environmentId, agent, prompt }) =>
     attempt(async (): Promise<{ terminalId?: string }> => {
       const text = promptOf(prompt, await settings())
-      if (environmentId) {
-        const answer = await cli([
-          'agent',
-          'launch',
-          `--environment=${environmentId}`,
-          `--worktree=id:${workspaceId}`,
-          `--agent=${agent}`,
-          // One argument with `=`: a task that starts with `-` is still the prompt, not a flag.
-          `--prompt=${text}`
-        ])
-        const terminalId = terminalIn(answer)
-        return terminalId ? { terminalId } : {}
-      }
-      const { terminalId } = await orca.host.call('agent.launch', { workspaceId, agent, prompt: text })
+      const selector = /^(?:identity:|folder:|id:|name:|path:|branch:)/.test(workspaceId)
+        ? workspaceId
+        : `id:${workspaceId}`
+      const args = [
+        'agent',
+        'launch',
+        ...(environmentId ? [`--environment=${environmentId}`] : []),
+        `--worktree=${selector}`,
+        `--agent=${agent}`,
+        // One argument with `=`: a task that starts with `-` is still the prompt, not a flag.
+        `--prompt=${text}`
+      ]
+      const answer = await cli(args)
+      const terminalId = sessionIn(answer) ?? terminalIn(answer)
       return terminalId ? { terminalId } : {}
+    })
+  )
+
+  /** Resolves an agent's workspace id/name to a local `workspace.list` id so `workspace.open` works cleanly. */
+  async function resolveLocalWorkspace(
+    workspaceId?: string,
+    workspaceName?: string
+  ): Promise<{ id: string; name?: string } | null> {
+    if (!orca.host.has('workspace.list')) {
+      return workspaceId ? { id: workspaceId, name: workspaceName } : null
+    }
+    const { workspaces } = await orca.host.call('workspace.list')
+    const byId = workspaceId ? workspaces.find((w) => w.id === workspaceId) : undefined
+    if (byId) {
+      return { id: byId.id, name: byId.name }
+    }
+    const pathPart = workspaceId && workspaceId.includes('::') ? workspaceId.slice(workspaceId.indexOf('::') + 2) : null
+    const byPath = pathPart ? workspaces.find((w) => w.path === pathPart) : undefined
+    if (byPath) {
+      return { id: byPath.id, name: byPath.name }
+    }
+    const byName = workspaceName ? workspaces.find((w) => w.name === workspaceName) : undefined
+    if (byName) {
+      return { id: byName.id, name: byName.name }
+    }
+    return workspaceId ? { id: workspaceId, name: workspaceName } : null
+  }
+
+  orca.panels.handle('agent.focus', ({ terminalId, environmentId, workspaceId, workspaceName }) =>
+    attempt(async (): Promise<{ how: 'focused' | 'workspace'; workspaceName?: string }> => {
+      // 1. Terminal agents can be focused directly in their pane/tab.
+      if (!isChatSession(terminalId)) {
+        if (environmentId) {
+          await cli(['terminal', 'switch', `--environment=${environmentId}`, `--terminal=${terminalId}`])
+          return { how: 'focused' }
+        }
+        if (orca.host.has('terminal.focus')) {
+          const res = await orca.host.call('terminal.focus', { terminalId }).catch(() => ({ focused: false }))
+          if (res.focused) {
+            return { how: 'focused' }
+          }
+        }
+      }
+
+      // 2. For native chat agents (or closed terminals), find their workspace and open it.
+      let targetWorkspaceId = workspaceId
+      let targetWorkspaceName = workspaceName
+      if (isChatSession(terminalId) && (!targetWorkspaceId || !targetWorkspaceName)) {
+        const shown = (await cli([
+          'agent',
+          'show',
+          `--id=${terminalId}`,
+          ...(environmentId ? [`--environment=${environmentId}`] : [])
+        ]).catch(() => null)) as { places?: { worktreeId?: string; workspace?: string }[] } | null
+        const place = shown?.places?.[0]
+        if (place) {
+          targetWorkspaceId = targetWorkspaceId ?? place.worktreeId
+          targetWorkspaceName = targetWorkspaceName ?? place.workspace
+        }
+      }
+
+      if (environmentId) {
+        if (!targetWorkspaceId) {
+          throw new Error('Could not find the workspace for this agent.')
+        }
+        const selector = /^(?:identity:|folder:|id:|name:|path:|branch:)/.test(targetWorkspaceId)
+          ? targetWorkspaceId
+          : `id:${targetWorkspaceId}`
+        await cli(['worktree', 'activate', `--environment=${environmentId}`, `--worktree=${selector}`])
+        return { how: 'workspace', ...(targetWorkspaceName ? { workspaceName: targetWorkspaceName } : {}) }
+      }
+
+      const resolved = await resolveLocalWorkspace(targetWorkspaceId, targetWorkspaceName)
+      if (!resolved) {
+        throw new Error('Could not find the workspace for this agent.')
+      }
+      await orca.host.call('workspace.open', { workspaceId: resolved.id })
+      return { how: 'workspace', ...(resolved.name ? { workspaceName: resolved.name } : {}) }
     })
   )
 
@@ -408,6 +720,9 @@ function start(
       await lookAtAgents()
       await lookAtClock()
       await lookAtSkill()
+      if (lark) {
+        await lookAtFeishu()
+      }
     }
   }
 }

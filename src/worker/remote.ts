@@ -36,7 +36,7 @@ export async function listEnvironments(cli: OrcaCli): Promise<Environment[]> {
   return environments
 }
 
-/** One paired server's repositories as projects, each with its worktrees. */
+/** One paired server's workspaces as selectable projects (one entry per workspace). */
 export async function listEnvironmentProjects(
   cli: OrcaCli,
   environment: Environment
@@ -46,35 +46,50 @@ export async function listEnvironmentProjects(
     cli(['repo', 'list', flag]),
     cli(['worktree', 'list', flag])
   ])
-  const projects = new Map<string, OrcaProject>()
+  const repoNames = new Map<string, string>()
   for (const repo of records(repos, 'repos')) {
     const id = text(repo.id)
     const name = text(repo.displayName)
     if (id && name) {
-      projects.set(id, { name, workspaces: [] })
+      repoNames.set(id, name)
     }
   }
+  const active: { name: string; repoName: string | null; workspace: OrcaWorkspace }[] = []
+  const counts = new Map<string, number>()
   for (const worktree of records(worktrees, 'worktrees')) {
     const id = text(worktree.id)
-    const project = projects.get(text(worktree.repoId) ?? '')
-    if (!id || !project || worktree.isArchived === true) {
+    if (!id || worktree.isArchived === true) {
       continue
     }
-    const workspace: OrcaWorkspace = {
-      id,
-      kind: 'worktree',
-      name: text(worktree.displayName) ?? id,
-      branch: branchName(worktree.branch),
-      environment
-    }
-    // The repository's own checkout first, as Orca's sidebar lists it.
-    if (worktree.isMainWorktree === true) {
-      project.workspaces.unshift(workspace)
+    const repoName = repoNames.get(text(worktree.repoId) ?? '') ?? null
+    const displayName = text(worktree.displayName) ?? repoName ?? id
+    counts.set(displayName, (counts.get(displayName) ?? 0) + 1)
+    active.push({
+      name: displayName,
+      repoName,
+      workspace: {
+        id,
+        kind: 'worktree',
+        name: displayName,
+        branch: branchName(worktree.branch),
+        environment
+      }
+    })
+  }
+  const projects = new Map<string, OrcaProject>()
+  for (const item of active) {
+    const label =
+      (counts.get(item.name) ?? 0) > 1 && item.repoName && item.repoName !== item.name
+        ? `${item.name} (${item.repoName})`
+        : item.name
+    const existing = projects.get(label)
+    if (existing) {
+      existing.workspaces.push(item.workspace)
     } else {
-      project.workspaces.push(workspace)
+      projects.set(label, { name: label, workspaces: [item.workspace] })
     }
   }
-  return [...projects.values()].filter((project) => project.workspaces.length > 0)
+  return [...projects.values()]
 }
 
 /**

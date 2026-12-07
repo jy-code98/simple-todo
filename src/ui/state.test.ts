@@ -5,6 +5,7 @@ import {
   addList,
   addTodo,
   agentPlace,
+  autoProjectOnAgent,
   canSend,
   cleanTitle,
   countsOf,
@@ -14,6 +15,7 @@ import {
   fieldsOf,
   filterProjects,
   formOf,
+  groupedVisibleTodos,
   initialState,
   isFiltered,
   moveTodo,
@@ -96,9 +98,9 @@ test('parsePrefs and parseDraft fall back on anything malformed', () => {
 test('lists: the old single title becomes the first list, and lists can be added, renamed and removed', () => {
   // Stored before there were several lists.
   assert.deepEqual(parsePrefs({ title: '  My   list ' }).lists, [{ id: 'default', title: 'My list' }])
-  assert.deepEqual(parsePrefs({ title: 7 }).lists, [{ id: 'default', title: 'Simple Todo' }])
+  assert.deepEqual(parsePrefs({ title: 7 }).lists, [{ id: 'default', title: 'DevTodo' }])
   const stored = parsePrefs({ lists: [{ id: 'work', title: 'Work' }, { id: 'work', title: 'Twice' }, { title: 'no id' }], list: 'work' })
-  assert.deepEqual(stored.lists, [{ id: 'default', title: 'Simple Todo' }, { id: 'work', title: 'Work' }])
+  assert.deepEqual(stored.lists, [{ id: 'default', title: 'DevTodo' }, { id: 'work', title: 'Work' }])
   assert.equal(stored.list, 'work')
   assert.equal(parsePrefs({ list: 'gone' }).list, 'default')
 
@@ -135,8 +137,8 @@ test('adds, edits, patches and removes tasks', () => {
     { id: 'n', done: false, createdAt: 9, text: 'New', priority: 'low' }
   ])
   // Editing replaces the fields: the urgent flag and the tag go when the form drops them.
-  const edited = updateTodo(seed, 'c', { ...formOf(seed[2]), text: 'Fixed', project: NO_PROJECT, priority: 'none' })
-  assert.deepEqual(edited[2], { id: 'c', done: false, createdAt: 3, text: 'Fixed' })
+  const edited = updateTodo(seed, 'c', { ...formOf(seed[2]), title: 'Fixed', text: '', project: NO_PROJECT, priority: 'none' })
+  assert.deepEqual(edited[2], { id: 'c', done: false, createdAt: 3, text: 'Fixed', title: 'Fixed' })
   assert.deepEqual(updateTodo(seed, 'c', { ...EMPTY_FORM, text: '' }), seed)
   assert.equal(patchTodo(seed, 'a', { done: true })[0].done, true)
   assert.deepEqual(ids(removeTodos(seed, ['a', 'd'])), ['b', 'c'])
@@ -190,22 +192,24 @@ test('names workspaces and where agents run', () => {
   assert.equal(agentPlace([], agents[0]), 'claude')
 })
 
-test('sending starts in the task\'s project and prefers agents already there', () => {
+test('sending starts in pick mode for the task\'s workspace and prefers agents already there', () => {
   const start = startSend(projects, seed[2])
-  assert.deepEqual(start, { agents: null, target: NEW_AGENT, workspace: '|web-main', busy: false })
+  assert.deepEqual(start, { mode: 'pick', agents: null, workspace: '|web-main', showAll: false, busy: false })
   assert.equal(canSend(projects, start), false)
 
   const none = withAgents(projects, start, [], seed[2])
-  assert.equal(none.target, NEW_AGENT)
+  assert.equal(none.mode, 'pick')
   assert.equal(canSend(projects, none), true)
   assert.equal(canSend([], none), false)
 
   const some = withAgents(projects, start, agents, seed[2])
   assert.deepEqual(some.agents?.map((agent) => agent.title), ['Fix login', 'Tune queries', 'Rotate keys'])
-  assert.equal(some.target, '|t2')
+  assert.equal(some.showAll, false)
   assert.equal(canSend(projects, some), true)
   assert.equal(canSend(projects, { ...some, busy: true }), false)
-  assert.equal(canSend(projects, { ...some, target: '|gone' }), false)
+  // No matching agent in the task's project: expands other workspaces by default.
+  const onlyOther = withAgents(projects, start, [agents[0]], seed[2])
+  assert.equal(onlyOther.showAll, true)
   // No Orca project for the task: the first workspace Orca lists.
   assert.equal(startSend(projects, seed[3]).workspace, '|api-main')
   assert.equal(startSend([], seed[3]).workspace, '')
@@ -261,8 +265,8 @@ test('a form carries tags and a due day', () => {
 
 test('editing keeps what the form does not edit', () => {
   const todo: Todo = { id: 'a', text: 'A', done: true, createdAt: 1, doneAt: 5, list: 'work', tags: ['x'], agent: { terminalId: 't', title: 'T', sentAt: 2 } }
-  assert.deepEqual(updateTodo([todo], 'a', { ...formOf(todo), text: 'B', tags: '' }), [
-    { id: 'a', done: true, createdAt: 1, doneAt: 5, list: 'work', agent: { terminalId: 't', title: 'T', sentAt: 2 }, text: 'B' }
+  assert.deepEqual(updateTodo([todo], 'a', { ...formOf(todo), title: 'B', text: '', tags: '' }), [
+    { id: 'a', done: true, createdAt: 1, doneAt: 5, list: 'work', agent: { terminalId: 't', title: 'T', sentAt: 2 }, text: 'B', title: 'B', status: 'done' }
   ])
 })
 
@@ -282,17 +286,29 @@ test('marks done with a time, archives, restores and moves between lists', () =>
   assert.equal('list' in setList(setList(seed, 'a', 'work'), 'a', 'default')[0], false)
 })
 
-test('each list shows its own to-dos, and archived ones only under Archived', () => {
+test('single-page mode merges legacy lists and groups stably with ungrouped last', () => {
   const todos: Todo[] = [
     ...seed,
-    { id: 'w', text: 'Work thing', done: false, createdAt: 9, list: 'work' },
-    { id: 'z', text: 'Put away', done: true, createdAt: 9, archivedAt: 10 }
+    { id: 'w', text: 'Work thing', done: false, createdAt: 9, list: 'work', project: 'alpha' },
+    { id: 'z', text: 'Put away', done: true, createdAt: 9, archivedAt: 10 },
+    { id: 'done-only', text: 'Finished project', done: true, createdAt: 11, project: 'zeta' }
   ]
   const prefs = { ...DEFAULT_PREFS, lists: [...DEFAULT_PREFS.lists, { id: 'work', title: 'Work' }] }
-  assert.deepEqual(ids(visibleTodos(stateOf({ todos, prefs }), TODAY)), ['c', 'a', 'd'])
-  assert.deepEqual(ids(visibleTodos(stateOf({ todos, prefs: { ...prefs, list: 'work' } }), TODAY)), ['w'])
-  assert.deepEqual(ids(visibleTodos(stateOf({ todos, prefs: { ...prefs, view: 'all' } }), TODAY)), ['c', 'a', 'd', 'b'])
+  // Open view merges legacy list items, hides archived and completed-only groups.
+  assert.deepEqual(ids(visibleTodos(stateOf({ todos, prefs }), TODAY)), ['c', 'a', 'd', 'w'])
   assert.deepEqual(ids(visibleTodos(stateOf({ todos, prefs: { ...prefs, view: 'archived' } }), TODAY)), ['z'])
+
+  const openGroups = groupedVisibleTodos(stateOf({ todos, prefs }), TODAY)
+  assert.deepEqual(
+    openGroups.map((g) => g.name),
+    ['alpha', 'orca', 'web', '未分组']
+  )
+  // In All view, completed-only group `zeta` appears in sorted order before ungrouped.
+  const allGroups = groupedVisibleTodos(stateOf({ todos, prefs: { ...prefs, view: 'all' } }), TODAY)
+  assert.deepEqual(
+    allGroups.map((g) => g.name),
+    ['alpha', 'orca', 'web', 'zeta', '未分组']
+  )
 })
 
 test('filters by tag and due day, sorts by due day, and searches tags', () => {
@@ -320,4 +336,12 @@ test('filters by tag and due day, sorts by due day, and searches tags', () => {
   assert.equal(isFiltered(state({ tags: ['bug'] })), true)
   assert.equal(isFiltered(state({ tags: ['gone'] })), false)
   assert.equal(isFiltered(state({ due: 'today' })), true)
+})
+
+test('autoProjectOnAgent moves ungrouped or Feishu-inbox tasks to the agent workspace group', () => {
+  assert.equal(autoProjectOnAgent({ project: undefined }, '结算解耦'), '结算解耦')
+  assert.equal(autoProjectOnAgent({ project: '飞书任务' }, '结算解耦'), '结算解耦')
+  assert.equal(autoProjectOnAgent({ project: 'AI诊断' }, '结算解耦'), undefined)
+  assert.equal(autoProjectOnAgent({ project: '飞书任务' }, '飞书任务'), undefined)
+  assert.equal(autoProjectOnAgent({ project: '飞书任务' }, ''), undefined)
 })

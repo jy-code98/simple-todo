@@ -24,17 +24,36 @@ export interface OrcaProject {
   workspaces: OrcaWorkspace[]
 }
 
-/** An agent running in a terminal, here or on a paired Orca server. */
+/** An agent running in a native chat or terminal, here or on a paired Orca server. */
 export interface AgentOption {
+  /** Terminal handle (`term_...`) or native chat session (`orca_session_id:...`). */
   terminalId: string
-  /** The terminal's title, which Orca sets to what the agent is working on. */
+  /** `chat` for native chat sessions, `terminal` for PTY terminal agents. */
+  kind?: 'chat' | 'terminal'
+  /** The conversation or terminal title, which Orca sets to what the agent is working on. */
   title: string
-  /** The agent's kind, such as `claude`. */
+  /** The agent's kind, such as `antigravity`, `codex`, or `claude`. */
   agent: string
   /** The workspace it runs in, when Orca names one. */
   workspaceId: string | null
+  /** Orca's display name for the workspace, if reported by `agent list`. */
+  workspaceName?: string
+  /** Current state reported by Orca (e.g. `working`, `waiting`, `done`). */
+  state?: string
+  /** Last activity timestamp (ms), used to put recent chats first. */
+  updatedAt?: number
   /** The paired Orca server that owns it; absent for an agent of this Orca. */
   environment?: { id: string; name: string }
+}
+
+/** Availability and sync state of the optional local `lark-cli` Feishu task integration. */
+export interface FeishuSyncStatus {
+  available: boolean
+  enabled: boolean
+  syncing: boolean
+  lastSyncAt?: number
+  lastError?: string
+  reason?: 'not-installed' | 'not-logged-in' | 'missing-scope' | 'disabled' | 'error'
 }
 
 /** A request either worked or failed with a message fit to show the person. */
@@ -58,6 +77,27 @@ declare module 'orca' {
       input: WorkspaceRef & { agent: string; prompt: string }
       output: Outcome<{ terminalId?: string }>
     }
+    /** Jumps to a bound agent: focuses its terminal pane, or opens the workspace holding a native chat. */
+    'agent.focus': {
+      input: { terminalId: string; environmentId?: string; workspaceId?: string; workspaceName?: string }
+      output: Outcome<{ how: 'focused' | 'workspace'; workspaceName?: string }>
+    }
+    /** Current availability and last sync state for the optional local `lark-cli` integration. */
+    'feishu.status': { output: FeishuSyncStatus }
+    /** Runs a pull sync from Feishu tasks into Orca right now. */
+    'feishu.sync': {
+      output: Outcome<{ added: number; updated: number; completed: number; status: FeishuSyncStatus }>
+    }
+    /** Writes a Feishu-synced to-do's done/reopen transition back to Feishu. */
+    'feishu.setDone': {
+      input: { guid: string; done: boolean }
+      output: Outcome<{ updatedAt?: number }>
+    }
+    /** Records deleted Feishu task guids so future pulls do not resurrect them. */
+    'feishu.dismiss': {
+      input: { guids: string[] }
+      output: Outcome
+    }
     /** The file agents append to-dos to. */
     'inbox.path': { output: { path: string } }
     /** Whether the quick-add shortcut was pressed while no panel was open to hear it. Asking clears it. */
@@ -66,5 +106,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     /** The quick-add shortcut was pressed: open the form for a new to-do. */
     compose: Record<string, never>
+    /** The worker's Feishu sync status changed (availability, syncing, last sync or error). */
+    'feishu.status': FeishuSyncStatus
   }
 }

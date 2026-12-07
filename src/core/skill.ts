@@ -1,22 +1,22 @@
 // The agent skill that tells a coding agent how to add a to-do. The same text reaches agents two
-// ways: `skills/simple-todo/SKILL.md` in this repository, for people who manage their agents'
+// ways: `skills/devtodo/SKILL.md` in this repository, for people who manage their agents'
 // skills themselves, and the copy the worker installs (src/worker/skill.ts). A test keeps the
 // file in step with this function.
 
-export const SKILL_NAME = 'simple-todo'
+export const SKILL_NAME = 'devtodo'
 
 /** The inbox as a skill names it: the same file for everyone, whatever their home folder is. */
-export const SKILL_INBOX = '~/.simple-todo/inbox.md'
+export const SKILL_INBOX = '~/.devtodo/inbox.md'
 
 export function skillText(): string {
   return `---
 name: ${SKILL_NAME}
-description: Add a to-do to the user's Simple Todo list in Orca. Use when the user asks to add, note or remember a to-do or task for later, or when you finish and leave follow-up work undone that the user should not lose.
+description: Add a to-do to the user's DevTodo list in Orca. Use when the user asks to add, note or remember a to-do or task for later, or when you finish and leave follow-up work undone that the user should not lose.
 ---
 
-# Simple Todo
+# DevTodo
 
-Simple Todo is the user's to-do list in Orca's sidebar. You add to it by appending lines to a
+DevTodo is the user's to-do list in Orca's sidebar. You add to it by appending lines to a
 file. Orca takes them in within a few seconds, or when it next starts, and empties the file.
 
 ## Add a to-do
@@ -31,8 +31,8 @@ missing. Each line is a Markdown list item:
 From a shell:
 
 \`\`\`sh
-mkdir -p ~/.simple-todo
-cat >> ~/.simple-todo/inbox.md <<'TODO'
+mkdir -p ~/.devtodo
+cat >> ~/.devtodo/inbox.md <<'TODO'
 - [ ] Text of the to-do !high @project-name #tag
 TODO
 \`\`\`
@@ -41,7 +41,7 @@ The markers are optional, and go anywhere in the line as words of their own:
 
 - \`!urgent\`, \`!high\`, \`!medium\` or \`!low\`: the priority.
 - \`@name\`: the project. Use the name Orca shows for it, which is usually the name of the
-  repository's folder. It has no spaces.
+  workspace's folder. It has no spaces.
 - \`#name\`: a tag. Repeat it for several.
 - \`due:YYYY-MM-DD\`, \`due:today\` or \`due:tomorrow\`: the due day.
 

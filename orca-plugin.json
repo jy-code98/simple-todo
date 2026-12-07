@@ -1,20 +1,20 @@
 {
   "manifestVersion": 2,
-  "id": "simple-todo",
-  "name": "Simple Todo",
-  "version": "0.1.0",
-  "description": "A to-do list in the sidebar: Markdown to-dos with priorities, due days, tags and lists, tagged with your Orca projects, that you can hand to an agent and follow. Open to-dos show in the status bar.",
+  "id": "devtodo",
+  "name": "DevTodo",
+  "version": "1.0.0",
+  "description": "Developer-first to-do sidebar for Orca: workspace-grouped Markdown tasks with 3-state status, one-click native Agent binding & launch, and optional local Feishu task sync.",
   "license": "MIT",
   "author": {
-    "name": "Celal Savur",
-    "url": "https://github.com/csavur"
+    "name": "jy-code98",
+    "url": "https://github.com/jy-code98"
   },
-  "repository": "https://github.com/csavur/simple-todo",
-  "homepage": "https://github.com/csavur/simple-todo",
+  "repository": "https://github.com/jy-code98/devtodo",
+  "homepage": "https://github.com/jy-code98/devtodo",
   "icon": "assets/icon.png",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "The Simple Todo panel in Orca: to-do cards with priorities, due days, tags and an agent at work on one of them."
+    "alt": "The DevTodo panel in Orca: workspace-grouped to-do cards with workflow statuses, native Agent links, due dates and optional Feishu sync."
   },
   "engines": {
     "orca": ">=1.4.248"
@@ -25,34 +25,39 @@
   "contributes": {
     "panels": [
       {
-        "id": "simple-todo",
-        "title": "Simple Todo",
+        "id": "devtodo",
+        "title": "DevTodo",
         "icon": "check",
         "entry": "panel/index.html"
       }
     ],
     "commands": [
       {
-        "id": "simple-todo.summary",
-        "title": "Simple Todo: Show Open Tasks"
+        "id": "devtodo.open",
+        "title": "DevTodo: Open Panel"
       },
       {
-        "id": "simple-todo.quickAdd",
-        "title": "Simple Todo: New To-do"
+        "id": "devtodo.summary",
+        "title": "DevTodo: Show Open Tasks"
+      },
+      {
+        "id": "devtodo.quickAdd",
+        "title": "DevTodo: New To-do"
       }
     ],
     "keybindings": [
       {
-        "command": "simple-todo.quickAdd",
+        "command": "devtodo.quickAdd",
         "key": "Mod+Alt+Slash"
       }
     ],
     "statusBarItems": [
       {
         "id": "open",
+        "text": "To-dos",
         "icon": "check",
-        "tooltip": "Open to-dos",
-        "command": "simple-todo.summary"
+        "tooltip": "Open DevTodo",
+        "command": "devtodo.open"
       }
     ],
     "settings": [
@@ -75,7 +80,7 @@
       {
         "key": "agentSkill",
         "title": "Let agents add to-dos",
-        "description": "Keeps a simple-todo skill in ~/.agents/skills, linked into ~/.claude/skills, that tells coding agents how to add a to-do. Turning it off removes the skill. A skill of that name you installed or changed yourself is left alone.",
+        "description": "Keeps a devtodo skill in ~/.agents/skills, linked into ~/.claude/skills, that tells coding agents how to add a to-do. Turning it off removes the skill. A skill of that name you installed or changed yourself is left alone.",
         "type": "boolean",
         "default": true
       },
@@ -92,6 +97,13 @@
         "key": "dueReminders",
         "title": "Remind me when a to-do is due",
         "description": "Show a desktop notification when a to-do becomes due or overdue.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "feishuSync",
+        "title": "Sync Feishu tasks into Orca",
+        "description": "When lark-cli is installed and logged in locally, pull your open Feishu tasks into the 飞书任务 group and write back done/reopen changes.",
         "type": "boolean",
         "default": true
       }

@@ -16,6 +16,8 @@ export interface Settings {
   dueReminders: boolean
   /** Keep the agent skill installed, so agents know how to add to-dos. */
   agentSkill: boolean
+  /** Pull open Feishu tasks into Orca (and write back done/reopen) when lark-cli is available. */
+  feishuSync: boolean
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -23,7 +25,8 @@ export const DEFAULT_SETTINGS: Settings = {
   autoComplete: false,
   archiveAfterDays: 14,
   dueReminders: true,
-  agentSkill: true
+  agentSkill: true,
+  feishuSync: true
 }
 
 export function parseSettings(stored: Record<string, unknown>): Settings {
@@ -34,7 +37,8 @@ export function parseSettings(stored: Record<string, unknown>): Settings {
     archiveAfterDays:
       typeof days === 'number' && Number.isFinite(days) && days >= 0 ? Math.floor(days) : DEFAULT_SETTINGS.archiveAfterDays,
     dueReminders: stored.dueReminders !== false,
-    agentSkill: stored.agentSkill !== false
+    agentSkill: stored.agentSkill !== false,
+    feishuSync: stored.feishuSync !== false
   }
 }
 
@@ -147,7 +151,10 @@ export function applyAgentStates(
     }
     changed = true
     const linked: Todo = { ...todo, agent: { ...link, state, ...(started ? { started: true } : {}) } }
-    return autoComplete && started && state === 'done' ? withDone(linked, true, now) : linked
+    // Only auto-complete when a task was actually dispatched (`sentAt` recorded), not merely bound.
+    return autoComplete && link.sentAt !== undefined && started && state === 'done'
+      ? withDone(linked, true, now)
+      : linked
   })
   return changed ? next : todos
 }

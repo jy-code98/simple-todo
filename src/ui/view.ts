@@ -5,16 +5,22 @@
 import { escapeHtml, renderMarkdown } from '../core/markdownHtml.ts'
 import type { SlashCommand } from '../core/slash.ts'
 import {
+  bodyOf,
+  composeTodoText,
   dayOf,
   dueLabel,
   dueStatus,
+  headingOf,
   PRIORITY_LABELS,
   priorityOf,
+  splitTodoContent,
+  statusOf,
   tagsOf,
   taskProgress,
-  titleOf
+  titleOf,
+  TODO_STATUS_LABELS
 } from '../core/todos.ts'
-import { DEFAULT_LIST, PRIORITIES, type AgentState, type Priority, type Todo } from '../core/types.ts'
+import { DEFAULT_LIST, PRIORITIES, TODO_STATUSES, type AgentState, type Priority, type Todo, type TodoStatus } from '../core/types.ts'
 import type { AgentOption } from '../protocol.ts'
 import {
   agentKey,
@@ -26,6 +32,7 @@ import {
   DUE_FILTER_LABELS,
   DUE_FILTERS,
   filterProjects,
+  groupedVisibleTodos,
   inView,
   isFiltered,
   listTodos,
@@ -35,6 +42,7 @@ import {
   projectChoices,
   SORT_LABELS,
   SORTS,
+  splitAgentsFor,
   visibleTodos,
   workspaceKey,
   workspaceLabel,
@@ -42,6 +50,7 @@ import {
   type SendState,
   type Sort,
   type TaskForm,
+  type TodoGroupView,
   type UiState,
   type View
 } from './state.ts'
@@ -80,6 +89,8 @@ const ICONS = {
   copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a1 1 0 0 1 1-1h9"/>',
   move: '<path d="M4 12h14M13 7l5 5-5 5"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 2"/>',
+  sync: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+  feishu: '<path d="M21 4 3 10.5l6.5 2.5L19 6l-7 8.5 2.5 5.5L21 4Z"/>',
   branch:
     '<circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-7 2.5-11.5 5.5"/>'
 } as const
@@ -191,38 +202,15 @@ export function filterPopover(state: UiState): string {
   return `<div class="popover filter-popover" role="menu">${projectGroup}${priorityGroup}${tagGroup}${dueGroup}</div>`
 }
 
-/** The menu behind the list's name: the lists, and what can be done with this one. */
-export function listsPopover(state: UiState): string {
-  const current = currentList(state.prefs)
-  const openIn = (id: string) =>
-    state.todos.filter((todo) => (todo.list ?? DEFAULT_LIST) === id && !todo.done && todo.archivedAt === undefined).length
-  const lists = state.prefs.lists
-    .map(
-      (list) =>
-        `<button class="menu-item check-item" type="button" role="menuitemradio" aria-checked="${list.id === current.id}" data-act="list-pick" data-value="${e(list.id)}"><span class="tick">${list.id === current.id ? icon('check') : ''}</span><span class="grow truncate">${e(list.title)}</span><span class="count">${openIn(list.id)}</span></button>`
-    )
-    .join('')
+/** The tools menu behind the title: export, import and agent instructions. */
+export function listsPopover(_state: UiState): string {
   const item = (act: string, name: IconName, label: string, className = '') =>
     `<button class="menu-item ${className}" type="button" role="menuitem" data-act="${act}">${icon(name, 'lead')}<span class="grow">${label}</span></button>`
-  const remove =
-    current.id === DEFAULT_LIST
-      ? ''
-      : state.confirmList
-        ? `<div class="menu-confirm"><span class="grow">Delete "${e(current.title)}" and its to-dos?</span>
-            <button class="text-button" type="button" data-act="list-delete-no">Keep</button>
-            <button class="text-button danger" type="button" data-act="list-delete-yes">Delete</button></div>`
-        : item('list-delete', 'trash', 'Delete this list', 'danger')
   return `<div class="popover lists-popover" role="menu">
-    <div class="menu-head"><span class="menu-title">Lists</span></div>
-    ${lists}
-    ${item('list-new', 'plus', 'New list')}
-    <div class="menu-rule"></div>
-    ${item('title-edit', 'edit', 'Rename this list')}
     ${item('export-markdown', 'download', 'Export as Markdown')}
     ${item('export-json', 'download', 'Export a backup (JSON)')}
     ${item('import', 'upload', 'Import a file…')}
     ${item('copy-inbox', 'copy', 'Copy instructions for agents')}
-    ${remove ? `<div class="menu-rule"></div>${remove}` : ''}
   </div>`
 }
 
@@ -238,22 +226,32 @@ export function header(state: UiState, now: number): string {
   const filtered = isFiltered(state)
   const filterOpen = state.popover === 'filter'
   const listsOpen = state.popover === 'lists'
-  const title = currentList(state.prefs).title
-  // A list still called by the default name shows its pencil all the time, as an invitation.
-  const unnamed = state.prefs.lists.length === 1 && title === DEFAULT_TITLE
+  const feishu = state.feishu
+  const feishuSyncBtn =
+    feishu?.available && feishu.enabled
+      ? (() => {
+          const title = feishu.syncing
+            ? '正在同步飞书任务…'
+            : feishu.lastError
+              ? `飞书同步出错：${feishu.lastError}（点击重试）`
+              : feishu.lastSyncAt !== undefined
+                ? `同步飞书任务（上次同步：${ageOf(feishu.lastSyncAt, now)}）`
+                : '同步飞书任务'
+          const classes = ['icon-button', 'feishu-sync-btn', feishu.syncing ? 'syncing' : '', feishu.lastError ? 'has-error' : '']
+            .filter(Boolean)
+            .join(' ')
+          return `<button class="${classes}" type="button" data-act="feishu-sync" title="${e(title)}" aria-label="${e(title)}" ${feishu.syncing ? 'disabled' : ''}>${icon('sync')}</button>`
+        })()
+      : ''
   return `<div class="header">
     <div class="grow">
-      ${
-        state.renaming
-          ? `<input class="title-input" data-input="title" maxlength="${MAX_TITLE_LENGTH}" aria-label="List name" value="${e(title)}" autocomplete="off" spellcheck="false">`
-          : `<div class="title-row anchor">
-              <button class="title" type="button" data-act="lists-toggle" aria-expanded="${listsOpen}" title="Lists, export and import"><span class="truncate">${e(title)}</span>${icon('chevron', 'title-caret')}</button>
-              <button class="title-edit${unnamed ? ' unnamed' : ''}" type="button" data-act="title-edit" title="Rename" aria-label="Rename the list, now &quot;${e(title)}&quot;">${icon('edit')}</button>
-              ${listsOpen ? listsPopover(state) : ''}
-            </div>`
-      }
+      <div class="title-row anchor">
+        <button class="title" type="button" data-act="lists-toggle" aria-expanded="${listsOpen}" title="Export, import and agent instructions"><span class="truncate">${DEFAULT_TITLE}</span>${icon('chevron', 'title-caret')}</button>
+        ${listsOpen ? listsPopover(state) : ''}
+      </div>
       <div class="subtitle">${subtitle}</div>
     </div>
+    ${feishuSyncBtn}
     ${iconButton('search-toggle', 'search', state.searching ? 'Close search' : 'Search', `aria-expanded="${state.searching}"`)}
     <div class="anchor">
       ${iconButton('filter-toggle', 'filter', filtered ? 'Filter (active)' : 'Filter', `aria-expanded="${filterOpen}" ${filtered ? 'data-on="true"' : ''}`)}
@@ -311,20 +309,37 @@ const OTHER = 'other'
 const NO_CHOICE = 'none'
 export const PROJECT_PREFIX = 'p:'
 
-// Two lines, to show how a to-do reads best: its first line is drawn as the title. The line
-// break is written as a character reference so it survives inside the attribute.
-const TEXT_PLACEHOLDER =
-  'Title, e.g. Fix the login redirect&#10;Details or a checklist. Type / for formatting.'
+const TITLE_PLACEHOLDER = '标题（必填），例如：排查新架构结算逻辑'
+const BODY_PLACEHOLDER = '正文 / 给 Agent 的执行说明（选填，支持 Markdown，输入 / 调出格式菜单）'
 
 /** The inputs of a task, shared by the new-task form and the editor. `scope` keeps their controls apart. */
 export function taskForm(state: UiState, form: TaskForm, scope: 'add' | 'edit'): string {
   const choices = projectChoices(state)
   // A stored project that no longer exists anywhere still shows, as itself.
   const names = form.project && !choices.includes(form.project) ? [...choices, form.project] : choices
-  const ready = form.text.trim().length > 0
+  const ready = form.title.trim().length > 0 || form.text.trim().length > 0
+  const previewSource = form.title.trim() ? composeTodoText(`# ${form.title.trim()}`, form.text) : form.text
+  const hasExtraValues = Boolean(form.tags.trim()) || form.status !== 'todo'
+  const showMore = form.showMore === true || hasExtraValues
   const body = form.preview
-    ? `<div class="preview md">${form.text.trim() ? renderMarkdown(form.text, { readOnly: true }) : '<span class="muted">Nothing to preview.</span>'}</div>`
-    : `<textarea class="field textarea" rows="3" data-input="text" data-scope="${scope}" placeholder="${TEXT_PLACEHOLDER}" aria-label="${scope === 'add' ? 'New to-do' : 'Edit to-do'}">${e(form.text)}</textarea>`
+    ? `<div class="preview md">${previewSource.trim() ? renderMarkdown(previewSource, { readOnly: true }) : '<span class="muted">Nothing to preview.</span>'}</div>`
+    : `<input class="field todo-title-input" data-input="todoTitle" data-scope="${scope}" placeholder="${TITLE_PLACEHOLDER}" aria-label="${scope === 'add' ? 'New to-do title' : 'Edit to-do title'}" autocomplete="off" value="${e(form.title)}">
+       <textarea class="field textarea" rows="${scope === 'add' ? 4 : 3}" data-input="text" data-scope="${scope}" placeholder="${BODY_PLACEHOLDER}" aria-label="${scope === 'add' ? 'New to-do body' : 'Edit to-do body'}">${e(form.text)}</textarea>`
+  const moreRow = showMore
+    ? `<div class="form-row">
+        <label class="select-wrap grow"><span class="status-dot status-${form.status}"></span>
+          <select class="field select" data-input="status" data-scope="${scope}" aria-label="Status">
+            ${TODO_STATUSES.map((s) => option(s, TODO_STATUS_LABELS[s], form.status === s)).join('')}
+          </select>${icon('chevron', 'caret')}
+        </label>
+        <label class="input-wrap grow">${icon('tag', 'lead')}
+          <input class="field" data-input="tags" data-scope="${scope}" placeholder="Tags, e.g. bug, idea" aria-label="Tags" autocomplete="off" spellcheck="false" value="${e(form.tags)}">
+        </label>
+      </div>`
+    : ''
+  const moreToggle = hasExtraValues
+    ? ''
+    : `<button class="text-button form-more-toggle" type="button" data-act="form-more" data-scope="${scope}">${showMore ? '收起更多属性' : '+ 更多属性（状态 / 标签）'}</button>`
   return `<div class="form" data-scope="${scope}">
     ${body}
     <div class="form-row">
@@ -340,16 +355,13 @@ export function taskForm(state: UiState, form: TaskForm, scope: 'add' | 'edit'):
           ${(['none', 'urgent', 'high', 'medium', 'low'] as Priority[]).map((p) => option(p, PRIORITY_LABELS[p], form.priority === p)).join('')}
         </select>${icon('chevron', 'caret')}
       </label>
-    </div>
-    <div class="form-row">
-      <label class="input-wrap grow">${icon('tag', 'lead')}
-        <input class="field" data-input="tags" data-scope="${scope}" placeholder="Tags, e.g. bug, idea" aria-label="Tags" autocomplete="off" spellcheck="false" value="${e(form.tags)}">
-      </label>
       <label class="input-wrap date-wrap">${icon('calendar', 'lead')}
         <input class="field date${form.due ? '' : ' unset'}" type="date" data-input="due" data-scope="${scope}" aria-label="Due day" value="${e(form.due)}">
       </label>
     </div>
     ${form.custom ? `<input class="field" data-input="customProject" data-scope="${scope}" placeholder="New project name, e.g. website" maxlength="60" aria-label="Project name" value="${e(form.customProject)}">` : ''}
+    ${moreRow}
+    ${moreToggle}
     <div class="form-actions">
       <button class="text-button" type="button" data-act="form-preview" data-scope="${scope}">${form.preview ? 'Write' : 'Preview'}</button>
       <span class="grow"></span>
@@ -377,7 +389,18 @@ export function slashMenu(commands: readonly SlashCommand[], active: number): st
 export const OTHER_PROJECT = OTHER
 
 export function composer(state: UiState): string {
-  return state.adding ? `<div class="composer">${taskForm(state, state.draft, 'add')}</div>` : ''
+  if (!state.adding) {
+    return ''
+  }
+  const sheetTitle = state.draft.project ? `新建待办 · ${e(state.draft.project)}` : '新建待办'
+  return `<div class="composer-backdrop" data-act="form-cancel" data-scope="add" aria-hidden="true"></div>
+    <div class="composer composer-sheet" role="dialog" aria-label="新建待办">
+      <div class="composer-sheet-head">
+        <span class="composer-sheet-title truncate">${sheetTitle}</span>
+        ${iconButton('form-cancel', 'close', 'Close', 'data-scope="add"')}
+      </div>
+      ${taskForm(state, state.draft, 'add')}
+    </div>`
 }
 
 // --- task rows -----------------------------------------------------------------------------
@@ -394,13 +417,13 @@ function menu(state: UiState, todo: Todo): string {
     </div>`
   }
   return `<div class="popover row-popover" role="menu">
-    ${item('send', 'agent', 'Send to agent')}
+    ${item('send', 'agent', todo.agent ? '更换 Agent' : '关联 / 执行 Agent')}
+    ${todo.agent ? item('unbind-agent', 'close', '解除绑定 Agent') : ''}
     ${item('edit', 'edit', 'Edit')}
     ${jumpable ? item('jump', 'external', 'Open project') : ''}
     <div class="menu-rule"></div>
     ${item('move-up', 'up', 'Move up')}
     ${item('move-down', 'down', 'Move down')}
-    ${state.prefs.lists.length > 1 ? item('move-list', 'move', 'Move to list…') : ''}
     <div class="menu-rule"></div>
     ${item('archive', 'archive', 'Archive')}
     ${item('delete', 'trash', 'Delete', 'danger')}
@@ -422,12 +445,12 @@ function moveSection(state: UiState, todo: Todo): string {
   </div>`
 }
 
-function agentChoice(state: UiState, agent: AgentOption, send: SendState): string {
+function sessionBindRow(state: UiState, todo: Todo, agent: AgentOption, boundKey: string | null): string {
   const key = agentKey(agent)
-  const on = send.target === key
-  return `<button class="choice" type="button" role="radio" aria-checked="${on}" data-act="send-target" data-value="${e(key)}">
-    <span class="radio"></span>
+  const isBound = boundKey === key
+  return `<button class="session-row${isBound ? ' is-bound' : ''}" type="button" data-act="bind-session" data-id="${e(todo.id)}" data-value="${e(key)}">
     <span class="grow"><span class="choice-title truncate">${e(agent.title)}</span><span class="choice-detail truncate">${e(agentPlace(state.projects, agent))}</span></span>
+    <span class="hover-cue">${isBound ? '当前已绑定' : '点击绑定'}</span>
   </button>`
 }
 
@@ -435,15 +458,57 @@ function sendSection(state: UiState, todo: Todo, send: SendState, agentKinds: re
   if (send.agents === null) {
     return `<div class="section"><div class="muted loading">Looking for agents…</div></div>`
   }
-  const toNew = send.target === NEW_AGENT
+  const boundKey = todo.agent ? `${todo.agent.environmentId ?? ''}|${todo.agent.terminalId}` : null
   const workspaces = workspaceOptions(state.projects)
-  const newAgent = `<button class="choice" type="button" role="radio" aria-checked="${toNew}" data-act="send-target" data-value="${NEW_AGENT}">
-      <span class="radio"></span>
-      <span class="grow"><span class="choice-title">A new agent</span><span class="choice-detail">Starts in a workspace you pick</span></span>
-    </button>`
-  const newFields = !toNew
-    ? ''
-    : workspaces.length === 0
+
+  // Mode 1 (default): one-click bind to an existing session, or enter the launch sub-view.
+  if (send.mode === 'pick') {
+    const { matched, others } = splitAgentsFor(state.projects, send.agents, todo)
+    const scoped = Boolean(todo.project) && matched.length > 0 && others.length > 0
+    const visibleAgents = scoped && !send.showAll ? matched : send.agents
+    const toggleOthers = scoped
+      ? `<button class="text-button" type="button" data-act="send-toggle-all">${
+          send.showAll ? `仅看 ${e(todo.project ?? '')}` : `其他工作区 (${others.length})`
+        }</button>`
+      : ''
+    const unbindBtn = todo.agent
+      ? `<button class="text-button danger" type="button" data-act="unbind-agent" data-id="${e(todo.id)}">解除绑定</button>`
+      : ''
+    const headTitle =
+      scoped && !send.showAll
+        ? `点选已有会话绑定（${e(todo.project ?? '')}）`
+        : '点选已有会话直接绑定'
+    const selectedWsLabel = workspaces.find((w) => w.value === send.workspace)?.label ?? todo.project ?? '选定工作区'
+    const listHtml =
+      visibleAgents.length > 0
+        ? `<div class="choices">${visibleAgents.map((agent) => sessionBindRow(state, todo, agent, boundKey)).join('')}</div>`
+        : `<div class="muted">当前没有在运行的会话，可以直接新开一个 Agent 执行。</div>`
+    return `<div class="section">
+      <div class="section-head">
+        <div class="section-title">${headTitle}</div>
+        <div class="section-head-actions">${toggleOthers}${unbindBtn}</div>
+      </div>
+      ${listHtml}
+      <div class="picker-divider"></div>
+      <button class="launch-entry" type="button" data-act="enter-launch">
+        ${icon('agent', 'lead')}
+        <span class="grow">
+          <span class="choice-title">新开 Agent 执行</span>
+          <span class="choice-detail truncate">带着这条待办内容在「${e(selectedWsLabel)}」起新会话</span>
+        </span>
+        <span class="launch-arrow">→</span>
+      </button>
+    </div>`
+  }
+
+  // Mode 2: launch a new agent with the to-do's title + body.
+  const heading = headingOf(todo)
+  const missingBody = bodyOf(todo).trim().length === 0
+  const draftBody = (send.bodyDraft ?? '').trim()
+  const targetReady = canSend(state.projects, send)
+  const canLaunch = targetReady && (!missingBody || draftBody.length > 0)
+  const launchFields =
+    workspaces.length === 0
       ? `<div class="muted">Orca listed no workspace to start an agent in.</div>`
       : `<div class="form-row">
           <label class="select-wrap grow">${icon('agent', 'lead')}
@@ -457,14 +522,29 @@ function sendSection(state: UiState, todo: Todo, send: SendState, agentKinds: re
             </select>${icon('chevron', 'caret')}
           </label>
         </div>`
+  const promptBlock = missingBody
+    ? `<div class="missing-body-box">
+        <div class="missing-body-notice">正文为空，建议补充背景或执行要求后再启动新 Agent。</div>
+        <textarea class="field textarea send-body-input" rows="3" data-input="send-body" placeholder="补充正文说明（启动时会自动保存到这条待办）" aria-label="Supplement to-do body">${e(send.bodyDraft ?? '')}</textarea>
+      </div>`
+    : `<div class="prompt-preview">将发送：# ${e(heading)} + 正文内容</div>`
+  const launchTitleOnlyBtn =
+    missingBody && !draftBody
+      ? `<button class="button ghost" type="button" data-act="send-title-only" data-id="${e(todo.id)}" ${targetReady ? '' : 'disabled'}>仍按标题启动</button>`
+      : ''
+  const primaryLabel = send.busy ? 'Starting…' : missingBody && draftBody ? '保存并启动' : '启动执行'
   return `<div class="section">
-    <div class="section-title">Send to</div>
-    <div class="choices" role="radiogroup">${send.agents.map((agent) => agentChoice(state, agent, send)).join('')}${newAgent}</div>
-    ${newFields}
+    <div class="section-head">
+      <button class="text-button" type="button" data-act="back-pick">← 返回选已有会话</button>
+      <div class="section-title">新开 Agent 执行</div>
+    </div>
+    ${launchFields}
+    ${promptBlock}
     <div class="form-actions">
-      <span class="grow"></span>
       <button class="button ghost" type="button" data-act="row-close">Cancel</button>
-      <button class="button primary" type="button" data-act="send-submit" data-id="${e(todo.id)}" ${canSend(state.projects, send) ? '' : 'disabled'}>${send.busy ? 'Sending…' : 'Send'}</button>
+      <span class="grow"></span>
+      ${launchTitleOnlyBtn}
+      <button class="button primary" type="button" data-act="send-submit" data-id="${e(todo.id)}" ${canLaunch ? '' : 'disabled'}>${primaryLabel}</button>
     </div>
   </div>`
 }
@@ -501,12 +581,19 @@ const AGENT_STATE_LABELS: Record<AgentState, string> = {
   gone: 'closed'
 }
 
-/** A to-do longer than this is folded to a preview until it is opened. */
-const FOLD_LINES = 8
-const FOLD_CHARS = 480
+/** A to-do body longer than two preview lines is folded until opened. */
+const FOLD_LINES = 2
+const FOLD_CHARS = 90
 
 export function isLong(text: string): boolean {
   return text.split('\n').length > FOLD_LINES || text.length > FOLD_CHARS
+}
+
+function statusPopover(todo: Todo, current: TodoStatus): string {
+  return `<div class="popover status-popover" role="menu">${TODO_STATUSES.map(
+    (s) =>
+      `<button class="menu-item check-item" type="button" role="menuitemradio" aria-checked="${current === s}" data-act="set-status" data-id="${e(todo.id)}" data-value="${s}"><span class="tick">${current === s ? icon('check') : ''}</span><span class="status-dot status-${s}"></span><span class="grow">${TODO_STATUS_LABELS[s]}</span></button>`
+  ).join('')}</div>`
 }
 
 export function row(
@@ -521,6 +608,8 @@ export function row(
   }
   const today = dayOf(now)
   const title = titleOf(todo)
+  const { title: heading, body } = splitTodoContent(todo)
+  const status = statusOf(todo)
   const priority = priorityOf(todo)
   const archived = todo.archivedAt !== undefined
   const progress = taskProgress(todo.text)
@@ -528,7 +617,12 @@ export function row(
   const agent = todo.agent
   // While an agent is still on it, say what the agent is doing; once it is gone, only that it was sent.
   const agentState = agent?.state && !(agent.state === 'done' && !agent.started) ? agent.state : null
-  const meta = [
+  const metaLeft = [
+    agent
+      ? `<button class="agent-jump-pill${agentState ? ` agent-${agentState}` : ''}" type="button" data-act="agent-jump" data-id="${e(todo.id)}" title="${e(agent.workspaceName ? `点击跳转到 ${agent.workspaceName} · ${agent.title}` : `点击跳转到 ${agent.title}`)}">${icon('agent')}<span class="truncate">${e(agent.title)}</span>${agentState ? `<span class="agent-state">${AGENT_STATE_LABELS[agentState]}</span>` : ''}${icon('external', 'jump-arrow')}</button>`
+      : archived || todo.done
+        ? ''
+        : `<button class="agent-slot-btn${action?.kind === 'send' ? ' open' : ''}" type="button" data-act="send" data-id="${e(todo.id)}" title="关联已有 Agent 或新开 Agent 执行">${icon('agent')}<span>+ Agent</span></button>`,
     priority === 'none'
       ? ''
       : `<span class="meta-item priority-text priority-${priority}">${icon('flag')}${PRIORITY_LABELS[priority]}</span>`,
@@ -538,14 +632,18 @@ export function row(
     progress.total > 0
       ? `<span class="meta-item progress" title="${progress.done} of ${progress.total} done"><span class="bar"><span style="width:${Math.round((progress.done / progress.total) * 100)}%"></span></span>${progress.done}/${progress.total}</span>`
       : '',
-    todo.project ? `<span class="meta-item">${icon('folder')}<span class="truncate">${e(todo.project)}</span></span>` : '',
     ...(todo.tags ?? []).map((tag) => `<button class="chip" type="button" data-act="tag" data-value="${e(tag)}" title="Show only #${e(tag)}">#${e(tag)}</button>`),
-    agent
-      ? `<span class="meta-item agent${agentState ? ` agent-${agentState}` : ''}" title="Sent to ${e(agent.title)}">${icon('agent')}<span class="truncate">${e(agent.title)}</span>${agentState ? `<span class="agent-state">${AGENT_STATE_LABELS[agentState]}</span>` : ''}</span>`
-      : '',
-    todo.origin === 'agent' ? `<span class="meta-item" title="Added through the agent inbox">${icon('agent')}from an agent</span>` : '',
-    `<span class="meta-item">${icon('clock')}${ageOf(todo.createdAt, now)}</span>`
+    todo.origin === 'agent' ? `<span class="meta-item" title="Added through the agent inbox">${icon('agent')}from an agent</span>` : ''
   ].join('')
+  const metaRight = todo.feishu
+    ? todo.feishu.url
+      ? `<button class="feishu-link-btn" type="button" data-act="link" data-href="${e(todo.feishu.url)}" title="在飞书中打开原任务">${icon('feishu')}<span>飞书</span>${icon('external', 'jump-arrow')}</button>`
+      : `<span class="feishu-link-btn static" title="同步自飞书任务">${icon('feishu')}<span>飞书</span></span>`
+    : ''
+  const metaHtml =
+    metaLeft || metaRight
+      ? `<div class="meta">${metaLeft ? `<div class="meta-left">${metaLeft}</div>` : ''}${metaRight ? `<div class="meta-right">${metaRight}</div>` : ''}</div>`
+      : ''
   const below =
     action?.kind === 'send'
       ? sendSection(state, todo, action.send, agentKinds)
@@ -556,23 +654,34 @@ export function row(
           : action?.kind === 'delete'
             ? deleteSection(todo)
             : ''
-  const long = isLong(todo.text)
+  const hasBody = body.length > 0
+  const long = hasBody && isLong(body)
   const folded = long && !state.expanded.includes(todo.id)
-  const classes = ['row', `priority-${priority}`, todo.done ? 'done' : '', archived ? 'archived' : '', action ? 'active' : '']
+  const statusBadge = archived
+    ? `<span class="status-pill status-archived"><span class="status-dot"></span>已归档</span>`
+    : `<span class="anchor status-anchor"><button class="status-pill status-${status}" type="button" data-act="status-menu" data-id="${e(todo.id)}" aria-expanded="${action?.kind === 'status'}" title="点击切换状态"><span class="status-dot status-${status}"></span>${TODO_STATUS_LABELS[status]}</button>${action?.kind === 'status' ? statusPopover(todo, status) : ''}</span>`
+  const headingHtml = heading ? renderMarkdown(heading, { readOnly: true }) : ''
+  const bodyHtml = hasBody
+    ? `<div class="md body-preview${folded ? ' folded' : ''}">${renderMarkdown(body, { boxId: todo.id, readOnly: archived })}</div>${long ? `<button class="text-button fold-toggle" type="button" data-act="fold" data-id="${e(todo.id)}">${folded ? 'Show more' : 'Show less'}</button>` : ''}`
+    : ''
+  const classes = ['row', `priority-${priority}`, `status-${status}`, todo.done ? 'done' : '', archived ? 'archived' : '', action ? 'active' : '']
     .filter(Boolean)
     .join(' ')
-  return `<li class="${classes}" data-id="${e(todo.id)}">
+  return `<li class="${classes}" data-id="${e(todo.id)}" title="${e(`创建于 ${ageOf(todo.createdAt, now)}`)}">
     ${archived ? '<span class="grip-space"></span>' : `<span class="grip" draggable="true" role="button" tabindex="0" data-drag="${e(todo.id)}" title="Drag to re-order (or focus and press ↑ ↓)" aria-label="Re-order &quot;${e(title)}&quot;: drag, or press the up and down arrow keys">${icon('grip')}</span>`}
     <div class="row-main">
-      <div class="md${folded ? ' folded' : ''}">${renderMarkdown(todo.text, { boxId: todo.id, readOnly: archived })}</div>
-      ${long ? `<button class="text-button fold-toggle" type="button" data-act="fold" data-id="${e(todo.id)}">${folded ? 'Show more' : 'Show less'}</button>` : ''}
-      <div class="meta">${meta}</div>
+      <div class="row-head">
+        ${statusBadge}
+        <div class="todo-title md">${headingHtml}</div>
+      </div>
+      ${bodyHtml}
     </div>
     <div class="row-actions anchor">
       ${archived ? '' : iconButton('done', todo.done ? 'undo' : 'check', `${todo.done ? 'Reopen' : 'Mark done'} "${title}"`, `data-id="${e(todo.id)}"`)}
       ${iconButton('menu', 'more', `Actions for "${title}"`, `data-id="${e(todo.id)}" aria-expanded="${action?.kind === 'menu'}"`)}
       ${action?.kind === 'menu' ? menu(state, todo) : ''}
     </div>
+    ${metaHtml}
     ${below}
   </li>`
 }
@@ -584,14 +693,63 @@ const EMPTY: Record<View, { title: string; detail: string }> = {
   archived: { title: 'Nothing archived', detail: 'Done to-dos you put away are kept here.' }
 }
 
+function groupStats(group: TodoGroupView, view: View): string {
+  if (view === 'all') {
+    return `${group.doneCount}/${group.todos.length} 已完成`
+  }
+  if (view === 'open') {
+    return [
+      group.doingCount > 0 ? `${group.doingCount} 进行中` : '',
+      group.todoCount > 0 ? `${group.todoCount} 待办` : ''
+    ]
+      .filter(Boolean)
+      .join(' · ')
+  }
+  return `${group.todos.length}`
+}
+
+function renderGroup(
+  state: UiState,
+  group: TodoGroupView,
+  now: number,
+  agentKinds: readonly { value: string; label: string }[]
+): string {
+  const collapsed = state.prefs.collapsedGroups.includes(group.key)
+  const orcaProject = group.isUngrouped ? undefined : state.projects.find((p) => p.name === group.key)
+  const firstWorkspace = orcaProject?.workspaces[0]
+  const openBtn = firstWorkspace
+    ? iconButton('group-open', 'external', `Open workspace "${group.name}"`, `data-value="${e(workspaceKey(firstWorkspace))}"`)
+    : ''
+  const addBtn =
+    state.prefs.view === 'archived'
+      ? ''
+      : iconButton('group-add', 'plus', `New to-do in "${group.name}"`, `data-value="${e(group.key)}"`)
+  const stats = groupStats(group, state.prefs.view)
+  return `<section class="todo-group${collapsed ? ' collapsed' : ''}" data-group="${e(group.key)}">
+    <div class="group-header">
+      <button class="group-toggle" type="button" data-act="group-toggle" data-value="${e(group.key)}" aria-expanded="${!collapsed}">
+        ${icon('chevron', 'group-caret')}
+        ${icon(group.isUngrouped ? 'list' : 'folder', 'group-icon')}
+        <span class="group-name truncate">${e(group.name)}</span>
+        <span class="group-stats">${e(stats)}</span>
+      </button>
+      <div class="group-actions">
+        ${addBtn}
+        ${openBtn}
+      </div>
+    </div>
+    ${collapsed ? '' : `<ul class="rows">${group.todos.map((todo) => row(state, todo, now, agentKinds)).join('')}</ul>`}
+  </section>`
+}
+
 export function list(
   state: UiState,
   now: number,
   agentKinds: readonly { value: string; label: string }[]
 ): string {
-  const shown = visibleTodos(state, dayOf(now))
-  if (shown.length > 0) {
-    return `<ul class="rows">${shown.map((todo) => row(state, todo, now, agentKinds)).join('')}</ul>`
+  const groups = groupedVisibleTodos(state, dayOf(now))
+  if (groups.length > 0) {
+    return `<div class="todo-groups">${groups.map((group) => renderGroup(state, group, now, agentKinds)).join('')}</div>`
   }
   const narrowed = inView(state).length > 0
   const nothing = listTodos(state).filter((todo) => todo.archivedAt === undefined).length === 0

@@ -3,13 +3,22 @@ import {
   AGENT_STATES,
   DEFAULT_LIST,
   PRIORITIES,
+  TODO_STATUSES,
   type AgentLink,
   type AgentState,
+  type FeishuLink,
   type Priority,
-  type Todo
+  type Todo,
+  type TodoStatus
 } from './types.ts'
 
 const MAX_TITLE_LENGTH = 60
+
+export const TODO_STATUS_LABELS: Record<TodoStatus, string> = {
+  todo: '待办',
+  doing: '进行中',
+  done: '已完成'
+}
 
 export const PRIORITY_LABELS: Record<Priority, string> = {
   urgent: 'Urgent',
@@ -27,13 +36,62 @@ function isPriority(value: unknown): value is Priority {
   return typeof value === 'string' && (PRIORITIES as readonly string[]).includes(value)
 }
 
+function isTodoStatus(value: unknown): value is TodoStatus {
+  return typeof value === 'string' && (TODO_STATUSES as readonly string[]).includes(value)
+}
+
+export function statusOf(todo: Pick<Todo, 'status' | 'done'>): TodoStatus {
+  if (todo.status && isTodoStatus(todo.status)) {
+    return todo.status
+  }
+  return todo.done ? 'done' : 'todo'
+}
+
+/** Joins title and optional Markdown body into the combined `text` field. */
+export function composeTodoText(title: string, body?: string): string {
+  const cleanTitle = title.trim()
+  const cleanBody = (body ?? '').trim()
+  return cleanBody ? `${cleanTitle}\n\n${cleanBody}` : cleanTitle
+}
+
+/** Splits a to-do into its title and body, falling back cleanly for legacy text-only items. */
+export function splitTodoContent(todo: Pick<Todo, 'text' | 'title' | 'body'>): { title: string; body: string } {
+  if (typeof todo.title === 'string' && todo.title.trim()) {
+    return { title: todo.title.trim(), body: typeof todo.body === 'string' ? todo.body.trim() : '' }
+  }
+  const lines = todo.text.split('\n')
+  const firstIndex = lines.findIndex((line) => line.trim().length > 0)
+  if (firstIndex === -1) {
+    return { title: '', body: '' }
+  }
+  const title = lines[firstIndex].trim()
+  const body = lines.slice(firstIndex + 1).join('\n').trim()
+  return { title, body }
+}
+
+export function headingOf(todo: Pick<Todo, 'text' | 'title' | 'body'>): string {
+  return splitTodoContent(todo).title
+}
+
+export function bodyOf(todo: Pick<Todo, 'text' | 'title' | 'body'>): string {
+  return splitTodoContent(todo).body
+}
+
+/** Builds the prompt sent to an agent from title and body. */
+export function agentPromptOf(todo: Pick<Todo, 'text' | 'title' | 'body'>, overrideBody?: string): string {
+  const title = headingOf(todo)
+  const body = (overrideBody !== undefined ? overrideBody : bodyOf(todo)).trim()
+  return body ? `# ${title}\n\n${body}` : title
+}
+
 const DAY = /^\d{4}-\d{2}-\d{2}$/
 
 function parseAgent(value: unknown): AgentLink | undefined {
   if (!value || typeof value !== 'object') {
     return undefined
   }
-  const { terminalId, environmentId, title, sentAt, state, started } = value as Record<string, unknown>
+  const { terminalId, environmentId, title, agent, workspaceId, workspaceName, sentAt, state, started } =
+    value as Record<string, unknown>
   if (typeof terminalId !== 'string' || !terminalId) {
     return undefined
   }
@@ -41,9 +99,27 @@ function parseAgent(value: unknown): AgentLink | undefined {
     terminalId,
     ...(typeof environmentId === 'string' && environmentId ? { environmentId } : {}),
     title: typeof title === 'string' && title ? title : 'Agent',
-    sentAt: typeof sentAt === 'number' ? sentAt : 0,
+    ...(typeof agent === 'string' && agent ? { agent } : {}),
+    ...(typeof workspaceId === 'string' && workspaceId ? { workspaceId } : {}),
+    ...(typeof workspaceName === 'string' && workspaceName ? { workspaceName } : {}),
+    ...(typeof sentAt === 'number' ? { sentAt } : {}),
     ...((AGENT_STATES as readonly string[]).includes(state as string) ? { state: state as AgentState } : {}),
     ...(started === true ? { started: true } : {})
+  }
+}
+
+function parseFeishu(value: unknown): FeishuLink | undefined {
+  if (!value || typeof value !== 'object') {
+    return undefined
+  }
+  const { guid, url, updatedAt } = value as Record<string, unknown>
+  if (typeof guid !== 'string' || !guid) {
+    return undefined
+  }
+  return {
+    guid,
+    ...(typeof url === 'string' && url ? { url } : {}),
+    ...(typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? { updatedAt } : {})
   }
 }
 
@@ -77,11 +153,17 @@ export function parseTodos(stored: unknown): Todo[] {
     }
     const tags = Array.isArray(raw.tags) ? cleanTags(raw.tags) : []
     const agent = parseAgent(raw.agent)
+    const feishu = parseFeishu(raw.feishu)
+    const status = isTodoStatus(raw.status) ? raw.status : undefined
+    const done = status ? status === 'done' : raw.done === true
     todos.push({
       id: raw.id,
       // An "@" mention feature, since removed, wrote `[@Title](agent:...)` into to-dos: read as `@Title`.
       text: raw.text.replace(/\[@([^\]\n]+)\]\(agent:[^)\s]*\)/g, '@$1'),
-      done: raw.done === true,
+      ...(typeof raw.title === 'string' && raw.title.trim() ? { title: raw.title.trim() } : {}),
+      ...(typeof raw.body === 'string' && raw.body.trim() ? { body: raw.body.trim() } : {}),
+      ...(status ? { status } : {}),
+      done,
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : 0,
       ...(typeof raw.project === 'string' && raw.project ? { project: raw.project } : {}),
       ...(isPriority(raw.priority) && raw.priority !== 'none' ? { priority: raw.priority } : {}),
@@ -91,6 +173,7 @@ export function parseTodos(stored: unknown): Todo[] {
       ...(typeof raw.archivedAt === 'number' ? { archivedAt: raw.archivedAt } : {}),
       ...(typeof raw.list === 'string' && raw.list && raw.list !== DEFAULT_LIST ? { list: raw.list } : {}),
       ...(agent ? { agent } : {}),
+      ...(feishu ? { feishu } : {}),
       ...(raw.origin === 'agent' ? { origin: 'agent' as const } : {})
     })
   }
@@ -101,9 +184,18 @@ export function listOf(todo: Todo): string {
   return todo.list ?? DEFAULT_LIST
 }
 
+/** Updates a task's workflow status while keeping `done` and `doneAt` in sync. */
+export function withStatus(todo: Todo, status: TodoStatus, now: number): Todo {
+  const { doneAt: _doneAt, status: _status, ...rest } = todo
+  if (status === 'done') {
+    return { ...rest, status: 'done', done: true, doneAt: todo.doneAt ?? now }
+  }
+  return { ...rest, ...(status === 'doing' ? { status: 'doing' } : {}), done: false }
+}
+
 /** Marks a task done or open again, keeping when it was finished. */
 export function withDone(todo: Todo, done: boolean, now: number): Todo {
-  const { doneAt: _doneAt, ...rest } = todo
+  const { doneAt: _doneAt, status: _status, ...rest } = todo
   return done ? { ...rest, done: true, doneAt: now } : { ...rest, done: false }
 }
 
@@ -209,13 +301,9 @@ export function projectsOf(todos: readonly Todo[]): string[] {
   return [...names].sort((a, b) => a.localeCompare(b))
 }
 
-/** A one-line plain name for a task: its first line of text, without Markdown markers. */
+/** A one-line plain name for a task: its title without Markdown markers. */
 export function titleOf(todo: Todo): string {
-  const firstLine =
-    todo.text
-      .split('\n')
-      .map((line) => line.trim())
-      .find((line) => line.length > 0) ?? ''
+  const firstLine = headingOf(todo)
   const plain = firstLine
     .replace(/^(#{1,6}\s+|[-*+]\s+(\[[ xX]\]\s+)?|\d+[.)]\s+|>\s+)/, '')
     .replace(/[*_`~]/g, '')
@@ -230,13 +318,13 @@ export interface StatusBarState {
   tooltip: string
 }
 
-/** What the status bar item shows. Hidden when nothing is open. Archived tasks never count. */
+/** What the status bar item shows. Always visible so the panel can be opened at any time. Archived tasks never count. */
 export function statusBarOf(todos: readonly Todo[], today?: string): StatusBarState {
   const open = todos.filter((todo) => !todo.done && todo.archivedAt === undefined)
   const urgent = open.filter((todo) => priorityOf(todo) === 'urgent').length
   const overdue = today ? open.filter((todo) => todo.due && todo.due < today).length : 0
   if (open.length === 0) {
-    return { visible: false, text: '', tone: 'neutral', tooltip: 'No open to-dos' }
+    return { visible: true, text: 'To-dos', tone: 'neutral', tooltip: 'Open DevTodo' }
   }
   const parts = [`${open.length} ${open.length === 1 ? 'to-do' : 'to-dos'}`]
   if (urgent > 0) {

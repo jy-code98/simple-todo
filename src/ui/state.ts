@@ -2,16 +2,20 @@
 // form stands for. No DOM and no Orca here, so every rule is unit-tested in Node.
 import {
   cleanTags,
+  composeTodoText,
   daysBetween,
   listOf,
   priorityOf,
   projectsOf,
   sortByPriority,
+  splitTodoContent,
+  statusOf,
   tagsOf,
-  withDone
+  withDone,
+  withStatus
 } from '../core/todos.ts'
-import { DEFAULT_LIST, PRIORITIES, type Priority, type Todo } from '../core/types.ts'
-import type { AgentOption, OrcaProject, OrcaWorkspace, WorkspaceRef } from '../protocol.ts'
+import { DEFAULT_LIST, FEISHU_GROUP, PRIORITIES, TODO_STATUSES, type Priority, type Todo, type TodoStatus } from '../core/types.ts'
+import type { AgentOption, FeishuSyncStatus, OrcaProject, OrcaWorkspace, WorkspaceRef } from '../protocol.ts'
 
 /** `archived` lists what was put away: out of the other three, still searchable here. */
 export type View = 'open' | 'done' | 'all' | 'archived'
@@ -32,7 +36,7 @@ export const SORT_LABELS: Record<Sort, string> = {
 export const NO_PROJECT = ''
 
 /** What the person chose and expects to find again after a restart. */
-export const DEFAULT_TITLE = 'Simple Todo'
+export const DEFAULT_TITLE = 'DevTodo'
 export const MAX_TITLE_LENGTH = 40
 
 /** A title as stored: trimmed, within the limit, and never empty. */
@@ -71,6 +75,8 @@ export interface Prefs {
   /** Tags to show: a to-do with any of them is listed. Empty means no tag filter. */
   tags: string[]
   due: DueFilter
+  /** Group keys (`project` name, or `NO_PROJECT` for ungrouped) currently collapsed. */
+  collapsedGroups: string[]
   /** The agent last launched, offered first next time. */
   agentKind: string
 }
@@ -84,7 +90,8 @@ export const DEFAULT_PREFS: Prefs = {
   hiddenPriorities: [],
   tags: [],
   due: 'any',
-  agentKind: 'claude'
+  collapsedGroups: [],
+  agentKind: 'antigravity'
 }
 
 function strings(value: unknown): string[] {
@@ -121,6 +128,7 @@ export function parsePrefs(stored: unknown): Prefs {
     ),
     tags: strings(raw.tags),
     due: DUE_FILTERS.includes(raw.due as DueFilter) ? (raw.due as DueFilter) : DEFAULT_PREFS.due,
+    collapsedGroups: strings(raw.collapsedGroups),
     agentKind: typeof raw.agentKind === 'string' && raw.agentKind ? raw.agentKind : DEFAULT_PREFS.agentKind
   }
 }
@@ -153,7 +161,12 @@ export function removeList(prefs: Prefs, id: string): Prefs {
 export interface TaskForm {
   /** The task being edited; absent while writing a new one. */
   id?: string
+  /** Single-line title (required in the UI form). */
+  title: string
+  /** Multi-line Markdown body (optional; also used as legacy text input in pure tests). */
   text: string
+  /** Workflow status. */
+  status: TodoStatus
   /** A project name, or NO_PROJECT. Ignored while `custom` is on. */
   project: string
   /** Whether the project is a name typed by hand (`customProject`). */
@@ -164,11 +177,15 @@ export interface TaskForm {
   tags: string
   /** `YYYY-MM-DD`, or empty for no due day. */
   due: string
+  /** Whether secondary fields (status, tags) are expanded. */
+  showMore?: boolean
   preview: boolean
 }
 
 export const EMPTY_FORM: TaskForm = {
+  title: '',
   text: '',
+  status: 'todo',
   project: NO_PROJECT,
   custom: false,
   customProject: '',
@@ -183,7 +200,11 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/
 export function parseDraft(stored: unknown): TaskForm {
   const raw = (stored && typeof stored === 'object' ? stored : {}) as Record<string, unknown>
   return {
+    title: typeof raw.title === 'string' ? raw.title : '',
     text: typeof raw.text === 'string' ? raw.text : '',
+    status: (TODO_STATUSES as readonly string[]).includes(raw.status as string)
+      ? (raw.status as TodoStatus)
+      : 'todo',
     project: typeof raw.project === 'string' ? raw.project : NO_PROJECT,
     custom: raw.custom === true,
     customProject: typeof raw.customProject === 'string' ? raw.customProject : '',
@@ -197,10 +218,13 @@ export function parseDraft(stored: unknown): TaskForm {
 }
 
 export function formOf(todo: Todo): TaskForm {
+  const { title, body } = splitTodoContent(todo)
   return {
     ...EMPTY_FORM,
     id: todo.id,
-    text: todo.text,
+    title,
+    text: body,
+    status: statusOf(todo),
     project: todo.project ?? NO_PROJECT,
     priority: priorityOf(todo),
     tags: (todo.tags ?? []).join(', '),
@@ -208,14 +232,30 @@ export function formOf(todo: Todo): TaskForm {
   }
 }
 
-type FormFields = Pick<Todo, 'text' | 'project' | 'priority' | 'tags' | 'due'>
+type FormFields = Pick<Todo, 'text' | 'title' | 'body' | 'status' | 'project' | 'priority' | 'tags' | 'due'>
 
 /** The stored fields a form stands for; absent ones are left out rather than stored empty. */
 export function fieldsOf(form: TaskForm): FormFields {
+  const explicitTitle = form.title.trim()
+  const rawBody = form.text.trim()
   const project = (form.custom ? form.customProject : form.project).trim()
   const tags = cleanTags(form.tags.split(/[\s,]+/))
+  const status = form.status && form.status !== 'todo' ? form.status : undefined
+  if (explicitTitle) {
+    return {
+      text: composeTodoText(explicitTitle, rawBody),
+      title: explicitTitle,
+      ...(rawBody ? { body: rawBody } : {}),
+      ...(status ? { status } : {}),
+      ...(project ? { project } : {}),
+      ...(form.priority !== 'none' ? { priority: form.priority } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
+      ...(DAY.test(form.due) ? { due: form.due } : {})
+    }
+  }
   return {
-    text: form.text.trim(),
+    text: rawBody,
+    ...(status ? { status } : {}),
     ...(project ? { project } : {}),
     ...(form.priority !== 'none' ? { priority: form.priority } : {}),
     ...(tags.length > 0 ? { tags } : {}),
@@ -226,18 +266,22 @@ export function fieldsOf(form: TaskForm): FormFields {
 export const NEW_AGENT = 'new'
 
 export interface SendState {
+  /** `pick`: one-click bind to an existing session; `launch`: start a new agent with the to-do. */
+  mode: 'pick' | 'launch'
   /** null while the worker is asked. */
   agents: AgentOption[] | null
-  /** NEW_AGENT or an `agentKey`. */
-  target: string
   /** The `workspaceKey` of where a new agent starts; empty when there is none to offer. */
   workspace: string
+  /** Whether to also show agents running in other workspaces when the task has a project. */
+  showAll?: boolean
+  /** Inline body draft typed inside the launch view when the to-do has no body yet. */
+  bodyDraft?: string
   busy: boolean
 }
 
 /** What is open under one task. One task at a time, and one thing under it. */
 export type RowAction =
-  | { kind: 'menu' | 'delete' | 'jump' | 'move'; id: string }
+  | { kind: 'menu' | 'status' | 'delete' | 'jump' | 'move'; id: string }
   | { kind: 'edit'; id: string; form: TaskForm }
   | { kind: 'send'; id: string; send: SendState }
 
@@ -269,6 +313,8 @@ export interface UiState {
   confirmList: boolean
   /** Long to-dos shown in full. */
   expanded: string[]
+  /** Availability and sync state of the optional local `lark-cli` Feishu integration. */
+  feishu: FeishuSyncStatus | null
   toast: Toast | null
 }
 
@@ -287,6 +333,7 @@ export function initialState(): UiState {
     confirmClear: false,
     confirmList: false,
     expanded: [],
+    feishu: null,
     toast: null
   }
 }
@@ -304,14 +351,22 @@ export function addTodo(
   if (!fields.text) {
     return [...todos]
   }
+  const done = fields.status === 'done'
   return [
     ...todos,
-    { id, done: false, createdAt: now, ...fields, ...(list !== DEFAULT_LIST ? { list } : {}) }
+    {
+      id,
+      done,
+      ...(done ? { doneAt: now } : {}),
+      createdAt: now,
+      ...fields,
+      ...(list !== DEFAULT_LIST ? { list } : {})
+    }
   ]
 }
 
 /** Replaces what a form edits; a field the form leaves empty is removed. The rest of the task stays. */
-export function updateTodo(todos: readonly Todo[], id: string, form: TaskForm): Todo[] {
+export function updateTodo(todos: readonly Todo[], id: string, form: TaskForm, now: number = Date.now()): Todo[] {
   const fields = fieldsOf(form)
   if (!fields.text) {
     return [...todos]
@@ -320,13 +375,33 @@ export function updateTodo(todos: readonly Todo[], id: string, form: TaskForm): 
     if (todo.id !== id) {
       return todo
     }
-    const { text: _text, project: _project, priority: _priority, tags: _tags, due: _due, ...kept } = todo
-    return { ...kept, ...fields }
+    const {
+      text: _text,
+      title: _title,
+      body: _body,
+      status: _status,
+      project: _project,
+      priority: _priority,
+      tags: _tags,
+      due: _due,
+      ...kept
+    } = todo
+    const next: Todo = { ...kept, ...fields }
+    const nextStatus = form.status
+    if (nextStatus === 'done') {
+      return { ...next, status: 'done', done: true, doneAt: todo.doneAt ?? now }
+    }
+    const { doneAt: _doneAt, ...open } = next
+    return { ...open, ...(nextStatus === 'doing' ? { status: 'doing' } : {}), done: false }
   })
 }
 
 export function setDone(todos: readonly Todo[], id: string, done: boolean, now: number): Todo[] {
   return todos.map((todo) => (todo.id === id ? withDone(todo, done, now) : todo))
+}
+
+export function setStatus(todos: readonly Todo[], id: string, status: TodoStatus, now: number): Todo[] {
+  return todos.map((todo) => (todo.id === id ? withStatus(todo, status, now) : todo))
 }
 
 /** Puts tasks away, or brings them back when `at` is null. */
@@ -356,6 +431,17 @@ export function patchTodo(todos: readonly Todo[], id: string, patch: Partial<Tod
   return todos.map((todo) => (todo.id === id ? { ...todo, ...patch } : todo))
 }
 
+/** Removes the bound agent from a to-do without touching its workflow status or text. */
+export function unbindAgent(todos: readonly Todo[], id: string): Todo[] {
+  return todos.map((todo) => {
+    if (todo.id !== id || !todo.agent) {
+      return todo
+    }
+    const { agent: _agent, ...rest } = todo
+    return rest
+  })
+}
+
 export function removeTodos(todos: readonly Todo[], ids: readonly string[]): Todo[] {
   const gone = new Set(ids)
   return todos.filter((todo) => !gone.has(todo.id))
@@ -371,9 +457,73 @@ export interface Counts {
   archived: number
 }
 
-/** The to-dos of the list being shown. */
+/** Single-page mode: every to-do lives in one unified view (merges any legacy list items). */
 export function listTodos(state: Pick<UiState, 'todos' | 'prefs'>): Todo[] {
-  return state.todos.filter((todo) => listOf(todo) === state.prefs.list)
+  return [...state.todos]
+}
+
+export interface TodoGroupView {
+  /** Project/workspace name, or `NO_PROJECT` (`''`) for ungrouped to-dos. */
+  key: string
+  /** Display label for the group header. */
+  name: string
+  isUngrouped: boolean
+  todos: Todo[]
+  todoCount: number
+  doingCount: number
+  doneCount: number
+}
+
+/**
+ * Groups visible to-dos by `todo.project` (workspace or custom group name):
+ * - Named groups sorted stably by name (`localeCompare`)
+ * - Ungrouped (`NO_PROJECT`) always placed last
+ * - Empty groups are omitted automatically (so completed groups hide in `open` view)
+ */
+export function groupedVisibleTodos(
+  state: Pick<UiState, 'todos' | 'prefs' | 'search'>,
+  today: string
+): TodoGroupView[] {
+  const shown = visibleTodos(state, today)
+  const buckets = new Map<string, Todo[]>()
+  for (const todo of shown) {
+    const key = todo.project?.trim() || NO_PROJECT
+    const list = buckets.get(key)
+    if (list) {
+      list.push(todo)
+    } else {
+      buckets.set(key, [todo])
+    }
+  }
+  const namedKeys = [...buckets.keys()]
+    .filter((key) => key !== NO_PROJECT)
+    .sort((a, b) => a.localeCompare(b))
+  const orderedKeys = buckets.has(NO_PROJECT) ? [...namedKeys, NO_PROJECT] : namedKeys
+  return orderedKeys.map((key) => {
+    const todos = buckets.get(key) ?? []
+    let todoCount = 0
+    let doingCount = 0
+    let doneCount = 0
+    for (const item of todos) {
+      const s = statusOf(item)
+      if (s === 'done') {
+        doneCount++
+      } else if (s === 'doing') {
+        doingCount++
+      } else {
+        todoCount++
+      }
+    }
+    return {
+      key,
+      name: key === NO_PROJECT ? '未分组' : key,
+      isUngrouped: key === NO_PROJECT,
+      todos,
+      todoCount,
+      doingCount,
+      doneCount
+    }
+  })
 }
 
 export function countsOf(todos: readonly Todo[], today: string): Counts {
@@ -419,6 +569,8 @@ function matchesSearch(todo: Todo, query: string): boolean {
   return (
     !needle ||
     todo.text.toLowerCase().includes(needle) ||
+    (todo.title ?? '').toLowerCase().includes(needle) ||
+    (todo.body ?? '').toLowerCase().includes(needle) ||
     (todo.project ?? '').toLowerCase().includes(needle) ||
     (todo.tags ?? []).some((tag) => tag.toLowerCase().includes(needle))
   )
@@ -589,16 +741,53 @@ export function projectOfAgent(projects: readonly OrcaProject[], agent: AgentOpt
   )
 }
 
+/** Moves an ungrouped or Feishu-inbox to-do into the bound/launched agent's workspace group. */
+export function autoProjectOnAgent(todo: Pick<Todo, 'project'>, workspaceProject?: string): string | undefined {
+  const target = workspaceProject?.trim()
+  if (!target || target === FEISHU_GROUP) {
+    return undefined
+  }
+  return !todo.project || todo.project === FEISHU_GROUP ? target : undefined
+}
+
 /** Where an agent runs, for the line under its title. */
 export function agentPlace(projects: readonly OrcaProject[], agent: AgentOption): string {
   const project = projectOfAgent(projects, agent)
   const workspace = project?.workspaces.find((w) => w.id === agent.workspaceId && sameHost(agent, w))
   const where = !project
-    ? null
+    ? agent.workspaceName ?? null
     : workspace && workspace.name !== project.name
       ? `${project.name} / ${workspace.name}`
       : project.name
-  return [agent.agent, where, agent.environment?.name].filter(Boolean).join(' · ')
+  return [agent.agent, where, agent.state, agent.environment?.name].filter(Boolean).join(' · ')
+}
+
+export function agentMatchesTodo(
+  projects: readonly OrcaProject[],
+  agent: AgentOption,
+  todo: Todo
+): boolean {
+  if (!todo.project) {
+    return false
+  }
+  return projectOfAgent(projects, agent)?.name === todo.project || agent.workspaceName === todo.project
+}
+
+export function splitAgentsFor(
+  projects: readonly OrcaProject[],
+  agents: readonly AgentOption[],
+  todo: Todo
+): { matched: AgentOption[]; others: AgentOption[] } {
+  const matched: AgentOption[] = []
+  const others: AgentOption[] = []
+  for (const agent of agents) {
+    if (agentMatchesTodo(projects, agent, todo)) {
+      matched.push(agent)
+    } else {
+      others.push(agent)
+    }
+  }
+  return { matched, others }
 }
 
 /** Agents already working in the task's project first: they are the likeliest target. */
@@ -607,18 +796,15 @@ export function agentsFor(
   agents: readonly AgentOption[],
   todo: Todo
 ): AgentOption[] {
-  const rank = (agent: AgentOption) => (projectOfAgent(projects, agent)?.name === todo.project ? 0 : 1)
-  return agents
-    .map((agent, index) => ({ agent, index }))
-    .sort((a, b) => rank(a.agent) - rank(b.agent) || a.index - b.index)
-    .map(({ agent }) => agent)
+  const { matched, others } = splitAgentsFor(projects, agents, todo)
+  return [...matched, ...others]
 }
 
-/** Where sending a task starts: the first running agent, else a new one in the task's project. */
+/** Where picking/launching an agent starts: in `pick` mode with the task's workspace preselected. */
 export function startSend(projects: readonly OrcaProject[], todo: Todo): SendState {
   const own = projects.find((project) => project.name === todo.project)
   const first = (own ?? projects[0])?.workspaces[0]
-  return { agents: null, target: NEW_AGENT, workspace: first ? workspaceKey(first) : '', busy: false }
+  return { mode: 'pick', agents: null, workspace: first ? workspaceKey(first) : '', showAll: false, busy: false }
 }
 
 export function withAgents(
@@ -627,16 +813,22 @@ export function withAgents(
   agents: readonly AgentOption[],
   todo: Todo
 ): SendState {
-  const ordered = agentsFor(projects, agents, todo)
-  return { ...send, agents: ordered, target: ordered.length > 0 ? agentKey(ordered[0]) : NEW_AGENT }
+  const { matched, others } = splitAgentsFor(projects, agents, todo)
+  const ordered = [...matched, ...others]
+  const boundKey = todo.agent ? `${todo.agent.environmentId ?? ''}|${todo.agent.terminalId}` : null
+  const boundInOthers = boundKey ? others.some((agent) => agentKey(agent) === boundKey) : false
+  const hasProject = Boolean(todo.project)
+  return {
+    ...send,
+    agents: ordered,
+    showAll: boundInOthers ? true : hasProject && matched.length > 0 ? false : true
+  }
 }
 
-/** Whether the send form names somewhere the task can go. */
+/** Whether the launch view has a valid workspace to start a new agent in. */
 export function canSend(projects: readonly OrcaProject[], send: SendState): boolean {
   if (send.busy || send.agents === null) {
     return false
   }
-  return send.target === NEW_AGENT
-    ? findWorkspace(projects, send.workspace) !== undefined
-    : send.agents.some((agent) => agentKey(agent) === send.target)
+  return findWorkspace(projects, send.workspace) !== undefined
 }

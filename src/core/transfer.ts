@@ -3,7 +3,7 @@
 import { cleanTags, listOf, parseTodos, priorityOf } from './todos.ts'
 import { DEFAULT_LIST, PRIORITIES, type Priority, type Todo } from './types.ts'
 
-export const EXPORT_FORMAT = 'simple-todo'
+export const EXPORT_FORMAT = 'devtodo'
 export const EXPORT_VERSION = 1
 
 export interface ListName {
@@ -186,7 +186,7 @@ export function importFile(
   } catch {
     backup = null
   }
-  if (backup && backup.format === EXPORT_FORMAT) {
+  if (backup && (backup.format === EXPORT_FORMAT || backup.format === 'simple-todo')) {
     const have = new Set(existing.map((todo) => todo.id))
     const lists: ListName[] = []
     for (const item of Array.isArray(backup.lists) ? backup.lists : []) {
@@ -218,7 +218,7 @@ function withList(todo: Todo, list: string): Todo {
 /** What agents are told: how to add a to-do by appending a line to the inbox file. */
 export function inboxInstructions(path: string): string {
   return [
-    `To add a to-do to my Simple Todo list in Orca, append one line per to-do to the file ${path}`,
+    `To add a to-do to my DevTodo list in Orca, append one line per to-do to the file ${path}`,
     '(create it if it does not exist). Each line is a Markdown list item:',
     '',
     '- [ ] Text of the to-do !high @project-name #tag due:2026-01-31',

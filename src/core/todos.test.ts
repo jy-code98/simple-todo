@@ -69,7 +69,12 @@ test('titleOf is the first line without Markdown markers', () => {
 })
 
 test('statusBarOf counts open tasks and flags urgent ones', () => {
-  assert.equal(statusBarOf([todo('a', { done: true })]).visible, false)
+  assert.deepEqual(statusBarOf([todo('a', { done: true })]), {
+    visible: true,
+    text: 'To-dos',
+    tone: 'neutral',
+    tooltip: 'Open DevTodo'
+  })
   assert.deepEqual(statusBarOf([todo('a'), todo('b', { done: true })]), {
     visible: true,
     text: '1 to-do',
@@ -117,8 +122,7 @@ test('parseTodos keeps the newer fields when they are well formed', () => {
   )
   assert.deepEqual(parseTodos([{ id: 'c', text: 'C', agent: { terminalId: 't', state: 'odd' } }])[0].agent, {
     terminalId: 't',
-    title: 'Agent',
-    sentAt: 0
+    title: 'Agent'
   })
 })
 
